@@ -344,6 +344,12 @@ bool AnathemaHDADevice::initHardware(IOService *provider)
 	if (!pci)
 		return false;
 	pci->retain();
+	const UInt16 vid = pci->configRead16(kIOPCIConfigVendorID);
+	const UInt16 did = pci->configRead16(kIOPCIConfigDeviceID);
+	if (vid == 0x1002 && did == 0x1640)
+		return false; // HDMI/DP function, no analog speaker path
+	if (vid == 0x1022 && did == 0x15e3)
+		LOG("AMD onboard HDA subsystem %08x", pci->configRead32(0x2c));
 	pci->setMemoryEnable(true);
 	pci->setBusMasterEnable(true);
 	if (pci->configRead16(kIOPCIConfigVendorID) == 0x8086) {

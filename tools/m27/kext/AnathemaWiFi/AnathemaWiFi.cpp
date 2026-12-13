@@ -42,6 +42,13 @@ bool AnathemaWiFi::start(IOService *provider)
 		return false;
 
 	uint16_t dev = pci->configRead16(kIOPCIConfigDeviceID);
+	const uint16_t vendor = pci->configRead16(kIOPCIConfigVendorID);
+	if (vendor == 0x14c3 && dev == 0x7925) {
+		IOLog("AnathemaWiFi: MT7925 requires mediatek/mt7925/{WIFI_MT7925_PATCH_MCU_1_1_hdr.bin,WIFI_RAM_CODE_MT7925_1_1.bin}\n");
+		return false; // Leave unclaimed. Intel CSR offsets do not apply.
+	}
+	// WIFI_MOCK also matches QEMU's pci-testdev.
+	if (vendor != 0x8086 && !(vendor == 0x1b36 && dev == 5)) return false;
 	const char *name = "unknown device", *family = "?";
 	for (unsigned i = 0; i < sizeof(chips) / sizeof(chips[0]); i++)
 		if (pci->configRead16(kIOPCIConfigVendorID) == 0x8086 && chips[i].id == dev) {

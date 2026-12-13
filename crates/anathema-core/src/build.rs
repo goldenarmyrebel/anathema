@@ -119,7 +119,8 @@ pub fn run(a: &Args) -> Result<()> {
     need(ctx.assets.join("AnathemaACPIPlatform.kext/Contents/Info.plist"), "the prebuilt AnathemaACPIPlatform.kext (the platform driver)")?;
     if aot_mode != "none" {
         need(ctx.assets.join(executable("m27aot")), "the m27aot recompiler")?;
-        need(ctx.assets.join("rt/aot_rt.c.o"), "m27aot's runtime objects (m27aot --build-rt)")?;
+        need(ctx.assets.join("rt/aot_rt.c.o"), "m27aot's runtime objects, built on macOS (tools/m27/rt-manifest.sh)")?;
+        crate::rt::verify(&ctx.assets.join("rt"), a.flag("allow-dev-rt"))?;
     }
     std::fs::create_dir_all(ctx.out.join(".done"))?;
     ev::log_to(&ctx.out.join("build.log"));
@@ -156,7 +157,8 @@ pub fn run(a: &Args) -> Result<()> {
 
     let tree = ctx.out.join("tree");
     let manifest = ctx.out.join("manifest.jsonl");
-    steps.run("root", "Assembling and patching the system", &account_stamp, || {
+    let root_params = format!("{} {}", account_stamp, payload::cache_patch_stamp());
+    steps.run("root", "Assembling and patching the system", &root_params, || {
         let _ = std::fs::remove_dir_all(&tree);
         let base = ctx.out.join("base.jsonl");
         root::assemble(&inputs, &aot_dir, &tree, &base)?;

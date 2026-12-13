@@ -30,6 +30,13 @@ static inline void anaInstallVT(OSObject *obj, AnaVT &vt, const int *slots, void
 	*(void ***)obj = &vt.table[2];
 }
 
+#ifndef OSMetaClassConstructorInit
+#define OSMetaClassConstructorInit(className, superclassName, init)
+#endif
+#ifndef OSDefineOperatorMethods
+#define OSDefineOperatorMethods(className)
+#endif
+
 // a class whose constructor installs its runtime vtable (declare with OSDeclareDefaultStructors and installVT())
 #define ANA_DEFINE_CLASS(className, superclassName)                                              \
 	OSDefineMetaClassWithInit(className, superclassName, )                                   \

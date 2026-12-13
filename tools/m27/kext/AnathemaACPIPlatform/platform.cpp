@@ -299,6 +299,17 @@ static void walk(AnathemaPlatform *platform, ACPI_HANDLE parent, IORegistryEntry
         if (!(status & ACPI_STA_DEVICE_PRESENT)) { walk(platform, child, parentEntry, depth + 1); continue; }
         IOACPIPlatformDevice *nub = makeNub(platform, child);
         if (!nub) continue;
+        // Discover capabilities without invoking firmware during enumeration.
+        auto has = [child](const char *name) {
+            ACPI_HANDLE handle;
+            return ACPI_SUCCESS(AcpiGetHandle(child, (char *)name, &handle));
+        };
+        if (has("_BST") && (has("_BIX") || has("_BIF")))
+            nub->setProperty("AnathemaBattery", true);
+        if (has("_BCL") && has("_BCM")) {
+            nub->setProperty("AnathemaBacklight", true);
+            nub->setProperty("AnathemaBrightnessQuery", has("_BQC"));
+        }
         nub->attachToParent(parentEntry, gIOACPIPlane);
         if (nub->attach(platform)) nub->registerService();
         walk(platform, child, nub, depth + 1);

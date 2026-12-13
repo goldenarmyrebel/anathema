@@ -90,9 +90,15 @@ OSDefineMetaClassAndStructors(AnathemaFB, IOFramebuffer)
 IOService *AnathemaFB::probe(IOService *provider, SInt32 *score)
 {
 	uint32_t flags = 0;
-	if (!PE_parse_boot_argn("anfb", &flags, sizeof(flags)) || !(flags & kANFBEnable)) return nullptr;
 	IOPCIDevice *pci = OSDynamicCast(IOPCIDevice, provider);
 	if (!pci) return nullptr;
+	if (pci->configRead16(kIOPCIConfigVendorID) == 0x1002 &&
+	    pci->configRead16(kIOPCIConfigDeviceID) == 0x150e &&
+	    pci->configRead8(8) == 0xc4) {
+		IOLog("AnathemaFB: Radeon 880M, preserving firmware framebuffer\n");
+		return nullptr;
+	}
+	if (!PE_parse_boot_argn("anfb", &flags, sizeof(flags)) || !(flags & kANFBEnable)) return nullptr;
 	if (!IOFramebuffer::probe(provider, score)) return nullptr;
 	bzero(&hw, sizeof(hw));
 	hw.pci = pci;

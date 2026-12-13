@@ -46,11 +46,15 @@ const OVERRIDES: [&str; 7] = [
 ];
 /// Prebuilt kexts the assets may carry. Each one found is linked into the collection with its bundle id as a root; a stick
 /// for hardware that needs none of them just leaves them out. (asset folder, bundle id)
-pub const OPTIONAL_KEXTS: [(&str, &str); 4] = [
+pub const OPTIONAL_KEXTS: [(&str, &str); 8] = [
+    ("AnathemaWiFi.kext", "net.summyt.anathema.wifi"),
     ("AnathemaUSBMap.kext", "net.summyt.anathema.usbmap"),
     ("AnathemaGbE.kext", "net.summyt.anathema.gbe"),
     ("AnathemaHDA.kext", "net.summyt.anathema.hda"),
     ("AnathemaFB.kext", "net.summyt.anathema.fb"),
+    ("AnathemaPS2.kext", "net.summyt.anathema.ps2"),
+    ("AnathemaI2CHID.kext", "net.summyt.anathema.i2chid"),
+    ("AnathemaPlatform.kext", "net.summyt.anathema.platform"),
 ];
 /// What Apple's networking stack needs next to AnathemaGbE (the entitlement shim below, and these drivers).
 const NET_ROOTS: [&str; 3] = ["com.apple.iokit.IONetworkingFamily", "com.apple.driver.usb.cdc.ecm", "com.apple.driver.AppleVirtIO"];
@@ -59,7 +63,7 @@ const AUDIO_ROOT: &str = "com.apple.iokit.IOAudioFamily";
 const AHCI: &str = "com.apple.driver.AppleAHCIPort";
 
 /// What decides the kernel step's output, for its stamp.
-const LINK_REV: u32 = 4;
+const LINK_REV: u32 = 5;
 
 pub fn stamp() -> String {
     // bump LINK_REV whenever the link options in `build` change
@@ -335,5 +339,8 @@ pub fn esp(ctx: &Ctx, kernel: &Path, esp: &Path, volume_uuid: &str) -> Result<()
     };
     fs::write(a.join("xargs.txt"), args)?;
     fs::write(a.join("xpatch-amd"), "1")?;
+    fs::write(a.join("xreport"), "1")?;
+    fs::write(a.join("xpat-wc"), "1")?;
+    fs::write(a.join("xnosleep"), "1")?;
     Ok(())
 }

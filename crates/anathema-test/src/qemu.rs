@@ -311,7 +311,9 @@ pub fn run_qemu_boot(
 
     drop(guard);
     let duration = start.elapsed();
-    let serial_log = std::fs::read_to_string(&serial_path).unwrap_or_default();
+    let serial_log = std::fs::read(&serial_path)
+        .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
+        .unwrap_or_default();
     if !debug_buf.is_empty() {
         let _ = std::fs::write(run_dir.join("debug_buf.txt"), &debug_buf);
     }

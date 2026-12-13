@@ -395,6 +395,17 @@ mod uefi_app {
         (counted > 0).then(|| counted * tsc_hz / (t1 - t0))
     }
 
+    fn clean_acpi_str(bytes: &[u8]) -> String {
+        bytes
+            .iter()
+            .copied()
+            .take_while(|&b| b != 0)
+            .map(|b| if (0x20..=0x7e).contains(&b) { b as char } else { '?' })
+            .collect::<String>()
+            .trim()
+            .into()
+    }
+
     // every \anathema\acpi\*.aml on the boot volume joins the firmware's tables, in name order: machine-specific
     // SSDTs (a device macos wants, a rename) without a loader change. returns what it did, for the boot log.
     fn add_file_acpi_tables(fs: &mut FileSystem) -> String {
@@ -422,11 +433,11 @@ mod uefi_app {
                 Ok(d) => {
                     note.push_str(&alloc::format!(
                         "acpi: table {} from {}, {} bytes, oem {} {}\n",
-                        String::from_utf8_lossy(&d[..4]),
+                        clean_acpi_str(&d[..4]),
                         path,
                         d.len(),
-                        String::from_utf8_lossy(&d[10..16]),
-                        String::from_utf8_lossy(&d[16..24]).trim_end_matches('\0')
+                        clean_acpi_str(&d[10..16]),
+                        clean_acpi_str(&d[16..24])
                     ));
                     tables.push(d);
                 }
@@ -441,7 +452,9 @@ mod uefi_app {
                 None => String::from("acpi: file tables NOT added: no 2.0 root pointer or no memory\n"),
             });
         }
-        print!("{}", note);
+        for line in note.lines() {
+            println!("{}", line);
+        }
         note
     }
 
@@ -1233,6 +1246,9 @@ mod uefi_app {
         } else {
             Some(read_amd_topology())
         };
+        // Build these while UEFI boot services are still live: amd_topology_patches constructs Vecs.
+        // The patches are applied after ExitBootServices, where allocating from the UEFI pool is invalid.
+        let topo_patches = topo.as_ref().map(amd_topology_patches).unwrap_or_default();
         if let Some(t) = topo {
             println!(
                 "amd cpu detected: {} cores, {} threads, {} threads per last level cache",
@@ -1517,16 +1533,16 @@ mod uefi_app {
         let mut usb_log: Vec<String> = Vec::new();
         let mut usb_maps: Vec<(u32, Vec<usbmap::MapPort>)> = Vec::new();
         let fw_aml = acpi_aml_tables();
-        // on real hardware keep a copy of the firmware's AML for later analysis
-        if core::arch::x86_64::__cpuid(1).ecx >> 31 & 1 == 0 && fs.read(cstr16!("\\anathema\\acpi\\DSDT.aml")).is_err() {
+        // on real hardware keep a copy of the firmware's AML for later analysis (in acpidump, NOT acpi which is for overrides!)
+        if core::arch::x86_64::__cpuid(1).ecx >> 31 & 1 == 0 && fs.read(cstr16!("\\anathema\\acpidump\\DSDT.aml")).is_err() {
             let mut note = |s: &str| {
                 println!("acpi dump: {}", s);
                 usb_log.push(alloc::format!("acpi dump: {}", s));
             };
-            match fs.create_dir_all(cstr16!("\\anathema\\acpi")) {
+            match fs.create_dir_all(cstr16!("\\anathema\\acpidump")) {
                 Ok(()) => {
                     for (name, t) in &fw_aml {
-                        let path = alloc::format!("\\anathema\\acpi\\{}.aml", name);
+                        let path = alloc::format!("\\anathema\\acpidump\\{}.aml", name);
                         let res = uefi::CString16::try_from(path.as_str())
                             .map_err(|_| String::from("bad name"))
                             .and_then(|c| fs.write(uefi::fs::PathBuf::from(c), t).map_err(|e| alloc::format!("{}", e)));
@@ -1536,7 +1552,7 @@ mod uefi_app {
                         }
                     }
                 }
-                Err(e) => note(&alloc::format!("cannot create \\anathema\\acpi: {}", e)),
+                Err(e) => note(&alloc::format!("cannot create \\anathema\\acpidump: {}", e)),
             }
         }
         if fs.read(cstr16!("\\anathema\\no-usb-map")).is_ok() {
@@ -2076,7 +2092,7 @@ mod uefi_app {
             if !mark_blob.is_empty() {
                 install_markers(&mark_blob);
             }
-            for pt in topo.iter().flat_map(|t| amd_topology_patches(t)) {
+            for pt in &topo_patches {
                 let dst = core::slice::from_raw_parts_mut((pt.va - KBASE) as *mut u8, pt.expect.len());
                 match apply_dyn_patch_in_buf(dst, pt.va, &pt) {
                     PatchOutcome::Applied => com1("anathema-xboot: patched "),

@@ -147,6 +147,9 @@ const CSIGS: &[(&str, &str)] = &[
     ("audit_token_to_au32", "vK^I^I^I^I^I^i^i^v"), ("audit_token_to_auid", "IK"), ("audit_token_to_euid", "IK"),
     ("audit_token_to_egid", "IK"), ("audit_token_to_ruid", "IK"), ("audit_token_to_rgid", "IK"),
     ("audit_token_to_pid", "iK"), ("audit_token_to_asid", "iK"), ("audit_token_to_pidversion", "iK"),
+    // launchd passes (audit token, attributes, operation, type, sockaddr).
+    // Without K the x86 callee interprets the type as the address pointer.
+    ("sandbox_check_network", "iK^v^ci^v"),
     ("SecTaskCreateWithAuditToken", "^v^vK"),
     // Swift explodes a uuid_t tuple into 16 UInt8 arguments: arm64 puts 8 in x0..x7 and packs the
     // other 8 into consecutive stack bytes, x86_64 gives 6 registers and 8-byte stack slots.
@@ -909,6 +912,8 @@ mod va_tests {
         // launchd gates every bootstrap lookup on these; the audit token is a 32-byte struct by reference on arm64
         // and a stack copy on x86_64, the filter argument a variadic arm64 stack slot
         assert!(matches!(classify("_sandbox_check"), Kind::VaInt(3)));
+        let Kind::Csig(network) = classify("_sandbox_check_network") else { panic!("missing network ABI") };
+        assert_eq!(network, "i{audit_token_t=[8I]}^v^ci^v");
         let Kind::CsigVa(enc, 3) = classify("_sandbox_check_by_audit_token") else { panic!("not a typed variadic") };
         assert!(enc.starts_with("i{audit_token_t=[8I]}^ci^v"), "{enc}");
         let c = emit(&[(0, "_sandbox_check_by_audit_token".into())]).1;

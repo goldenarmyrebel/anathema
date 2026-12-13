@@ -8,6 +8,19 @@ extern "C" void kprintf(const char *, ...);
 
 OSDefineMetaClassAndStructors(AnathemaCPUInterruptController, IOCPUInterruptController);
 
+// This method is present in the pinned XNU but the MacKernelSDK's virtual slot
+// for it is three entries late. Call its exported kernel symbol directly.
+extern "C" IOReturn anacpiInitCPUInterruptController2(IOCPUInterruptController *controller,
+                                                       int sources, int cpus)
+    __asm__("__ZN24IOCPUInterruptController26initCPUInterruptControllerEii");
+
+IOReturn AnathemaCPUInterruptController::initCPUInterruptController(int sources) {
+    // XNU's one-argument wrapper dispatches through vtable slot 0x908. The SDK
+    // declares the two-argument method at slot 0x920, which is reserved in this
+    // kernel, so call the pinned method by symbol instead of using virtual dispatch.
+    return anacpiInitCPUInterruptController2(this, sources, sources);
+}
+
 IOReturn AnathemaCPUInterruptController::handleInterrupt(void *, IOService *, int source) {
     // source is the IDT vector; device controllers own ranges of it.
     if (table && source >= 0 && source < kAnVectors && table[source])
