@@ -37,6 +37,8 @@ pub struct BootMilestones {
     pub kernel_jumped: bool,
     pub waiting_for_root: bool,
     pub userspace_reached: bool,
+    pub launchd_early_boot_complete: bool,
+    pub init_exited: bool,
     pub kernel_panic: bool,
     pub panic_line: Option<String>,
 }
@@ -202,7 +204,8 @@ pub fn analyze_boot_output(serial: &str, debug_buf: &str) -> BootMilestones {
     let combined = format!("{serial}\n{debug_buf}");
     let panic_line = combined
         .lines()
-        .find(|l| l.contains("panic(cpu") || l.contains("Debugger called:"))
+        .find(|l| l.contains("panic(cpu"))
+        .or_else(|| combined.lines().find(|l| l.contains("Debugger called:")))
         .map(|l| l.trim().to_string());
     BootMilestones {
         xboot_started: serial.contains("anathema-xboot: start") || serial.contains("anathema-xboot: native"),
@@ -214,6 +217,8 @@ pub fn analyze_boot_output(serial: &str, debug_buf: &str) -> BootMilestones {
             || serial.contains("anx sandbox")
             || serial.contains("hello, launchd")
             || serial.contains("BaseSystem environment"),
+        launchd_early_boot_complete: combined.contains("Early boot complete. Continuing system boot."),
+        init_exited: combined.contains("initproc exited") || combined.contains("pid 1 exited --"),
         kernel_panic: panic_line.is_some(),
         panic_line,
     }

@@ -129,12 +129,14 @@ fn run() -> Result<bool> {
             match run_qemu_boot(q, fw, img, &out_dir.join("qemu"), &cli.boot) {
                 Ok(b) => {
                     println!(
-                        "      booted: xboot={}, kext_block={}, jumped={}, waiting_root={}, userspace={}, panic={}",
+                        "      milestones: xboot={}, kext_block={}, jumped={}, waiting_root={}, userspace={}, early_boot_complete={}, init_exited={}, panic={}",
                         b.milestones.xboot_started,
                         b.milestones.kext_block_installed,
                         b.milestones.kernel_jumped,
                         b.milestones.waiting_for_root,
                         b.milestones.userspace_reached,
+                        b.milestones.launchd_early_boot_complete,
+                        b.milestones.init_exited,
                         b.milestones.kernel_panic
                     );
                     boot_res = Some(b);
