@@ -386,3 +386,9 @@ Rebuilt only logind and loginwindow from the local version-matched 26C5056a sour
 - Started qemu-merged-loader-original-config-stage-01 from the merged-loader baseline, whose APFS backing is the original test image rather than the manual-login experiment chain. The only diagnostic overlay change is the already-tested staging job for the two built and verified files; no preference or account setting was changed. Require ZMETA_STAGED and a stopped VM before testing a separate cold boot.
 
 - The original-configuration staging run reached ZMETA_STAGED: both rebuilt services passed the guest's signature check and were staged on the virtual overlay. The follow-up qemu-login-desktop-check-01 cold boot uses a read-only diagnostic in place of the staging job, no carrier, and the original login preferences. Its five-minute outcome is pending. No physical drives are attached.
+
+### Original-login cold boot: Finder opens; desktop not yet complete
+
+- qemu-login-desktop-check-01 used the merged loader and both signing-metadata-preserving login services. Its original test login configuration reached the Finder menu bar by 180 seconds. No password was supplied during the run, and no account or login preference was changed.
+- A virtual Command-N made Finder highlight File and eventually open a real window, visible at 240 seconds and still present at the 300-second cap. It remained on a loading state over a black background. Moving the virtual pointer toward the bottom did not reveal the Dock. This verifies session entry and input reaching Finder, but not a fully usable desktop, a working Dock, Metal, or bare-metal boot.
+- Next probe: read the console UID and observe Finder, Dock, WindowServer and runningboardd in an offline child with the same settings. Separate Dock not launched from Dock alive but not rendering, and Finder waiting from Finder exiting. No additional authentication change, system rebuild, or physical disk use.
