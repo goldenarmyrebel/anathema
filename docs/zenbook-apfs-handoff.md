@@ -2,6 +2,42 @@
 
 Last checked: 2026-12-13
 
+### Confirmed loginwindow exit site
+
+The qemu-login-debug-02 overlay did not register the job and is invalid. In qemu-login-debug-03 the corrected binary plist and built-in translator trace captured repeated normal exits from LoginPortJuggler init. SessionCreate and SessionGetInfo returned success. For PID 103 the session ID was 0x186a3. NSNumber creation succeeded and the same object reached SLSessionOwner sessionOwnerForNewSessionWithAuditSessionID: at ARM image offset 0x7cf4. The method returned nil. The error branch calls exit(0) at ARM offset 0x85c0, corresponding to the translated trace at +0x1710b0. Multiple processes followed that path. This explains the clean exits. The underlying owner creation failure remains open. Do not bypass the failure check or synthesize an owner. Trace the session manager and display server registration next.
+
+### Unified logging experiment
+
+Both manual-login overlays reached early boot and the ZLOG marker. In qemu-session-check-06 the translated log utility aborted while parsing the process predicate (NSInvalidArgumentException). In qemu-session-check-07 plain log stream with filtering downstream reached LoggingSupport, then log itself faulted with signal 11 at image+0xda42c during OSLogEventLiveStream handling. ZEND marks pipeline completion only. Neither run established the cause of loginwindow's exits. Capture persisted events or instrument process exits independently of this live log utility next.
+
+Runs 02, 04, 05, 06 and 07 all recorded init_featureflags signal 6. The root preparation code already wraps this helper and ignores the exit. It is a recurring issue with no demonstrated causal link to the session loop.
+
+The local 27.3 OS cryptex ARM cache index lists CoreRepairCore, CoreRepairKit and CoreRepairUI but no CoreRepairBase. The local private framework ZIP contains only the reconstructed file. Its ARM UUID is 554AA14A-CC52-3AF0-AF67-D992CA9DD07E. Use the version-matched Recovery cache and its subcaches for extraction work.
+
+### Manual login comparison and Golden Gate preflight
+
+The follow-up qemu-session-check-05 routed loginwindow stdout and stderr to /dev/console and retained the manual-login preference. The service manager confirmed both paths. The session instance showed seven starts and latest exit 0. No explicit cause surfaced on those streams. Next capture the guest's unified log for loginwindow, logind and WindowServer, correlated by session PID, and verify console ownership at exit. Avoid interpreting successful exit as successful authentication.
+
+The framework preflight also counted no chained fixups payload in the extracted ARM library. Its x86 translation had 80 chained imports and chain starts only in __XDATA. The translated recoveryosd had 198 chained imports and chain starts in __DATA_CONST, __DATA and __XDATA. No new Recovery VM was warranted.
+
+In qemu-session-check-04 the only change from the second diagnostic configuration was renaming the autoLoginUser preference in a disposable overlay. The credential file was unchanged. The session instance had eight starts, last exit code 0, another start scheduled, and the parent had zero starts. Logind was running and id resolved the test user as 501. Disabling this preference alone did not prevent the loop. Check the separate qemu-session-check-05 run for console output before drawing conclusions about the exit cause.
+
+The read-only tools/m27/check-recovery-layout.py found the same five issues in CoreRepairBase.arm64e and CoreRepairBase.x86. The objc stubs violate their 32-byte alignment and the virtual/file offsets of __DATA_CONST, __AUTH_CONST, __AUTH and __DATA differ modulo 4096. The loader-relative x86 recoveryosd passed these two layout checks. Correct the standalone extraction before repeating translation. These checks do not establish binding or runtime compatibility.
+
+### Follow-up on the per-session login job
+
+The second disposable trace (`qemu-session-check-02/serial.log`, marker `ZJOB`) resolves the parent-counter ambiguity below. The UUID-qualified loginwindow instance reported seven starts, last exit code 0, job state exited and another start scheduled. The parent reported zero starts. The instance used the console argument and reported a 10-second minimum runtime. Only the latest exit status was observed. logind was running as PID 92 on its first start.
+
+The guest resolved anathema as UID 501, staff, with local account and admin membership. The manifest assigns /Users/anathema to 501:20. This establishes account lookup, not successful authentication. Next compare a manual-login overlay with the same display settings and trace the session instance's stderr and exit timing. Preserve the original login settings on disk. If manual login also loops, investigate the console session lifecycle before changing GPU settings.
+
+### Full-system session trace on the USB display settings
+
+The disposable run in `qemu-session-check-01/serial.log` used `net-test.vmdk` with `anfb=5`. As in the earlier login trace, a diagnostic job occupied the PerfPowerServices slot in the overlay. All three ZCHECK samples returned UID 88 for /dev/console, zero starts and no exit for system/com.apple.loginwindow, and no gui/501 domain. The system job listed a separate UUID-qualified instance. Its state cannot be inferred from the parent's counters. The root builder assigns the test user UID 501 and the staged manifest includes the account record.
+
+Next, query the UUID-qualified instance and logind directly, check live account lookup and compare with a manual-login overlay. An absent user session explains why an authenticated desktop was unavailable during these samples. The reason for that absence and the ability to present a login window remain unverified. Neither physical drive was attached to the test.
+
+For the next experiments, see the [proposed 27.3 desktop and Recovery test plan](zenbook-27-3-test-plan.md). The latest Golden Gate loader result is [at the end of this log](#result-golden-gate-loader-relative-retest). The Seagate write and readback completed. Earlier instructions about an unwritten USB are historical.
+
 ## Recovery and Stambha test results
 
 Updated 2026-12-13. The results below supersede the earlier note that a compatible Recovery candidate had not yet been located. The Seagate was not connected to any of these VMs and was not rewritten. QEMU Recovery tests are capped at five minutes; do not rebuild the full system just to repeat the same test.
@@ -270,3 +306,83 @@ Review question: What is the smallest reproducible way to recover or rebuild Cor
 - The 27.3 full-system compatibility VM reached GG273_PROBE_START and GG273_PROBE_RELATIVE_PATH. The rebuilt daemon's direct loader-relative dependency reached the staged CoreRepairBase file. dyld rejected it: section __TEXT/__objc_stubs declared 32-byte alignment, but its address was 0x1BCCBDD50. The same error also noted a restriction on @ path expansion. Do not change the guest security policy to work around it.
 - The shell reported GG273_PROBE_EXIT=134 again, this time after dyld inspected the actual companion file. The daemon did not enter Recovery. The final frame was still boot text; the diagnostic VM was stopped normally within the five-minute cap once the loader error was decisive. No physical drive or original image was modified.
 - The next technical gate is a correctly reconstructed standalone framework: align the actual sections and segments and preserve the necessary pointer fixups and Objective-C metadata. Do not just lower the alignment flag to get past one validator. Validate the resulting Mach-O offline, then test loading it with a normal supported library configuration before attempting a Recovery shell or GUI.
+
+### Follow-up: logind session-start trace
+
+- The offline qemu-login-debug-logind01 overlay added only M27AOT_TRACE to the existing com.apple.logind launch job. It retained the prior loginwindow tracing overlay; the backing disk and physical drives were not changed.
+- logind (PID 92) dispatched startup work. The worker called login.framework's SOStartSessionWithOptions at translated offset +0x4183c. The original ARM caller branches on the returned status, but serial.log captured one call entry and no matching return. Ten or more loginwindow instances still followed the confirmed missing-session-owner exit path. No kernel panic was observed. The trace shows a pending or otherwise unobserved call, not which service it is waiting on.
+- Next, a standard guest sample of logind while its session-start call is pending. Distinguish a synchronous lookup, IPC wait, lock, and failure to sample. Do not synthesize a session owner, change authentication settings, or use graphics changes as a substitute for session registration.
+
+### Confirmed native session-start wait
+
+- qemu-logind-stack-01 completed its bounded run. The built-in sample tool returned zero. All 249 samples of logind's startup worker showed login.framework's SOStartSessionWithOptions waiting for a synchronous XPC reply in xpc_connection_send_message_with_reply_sync. The main thread remained in its ordinary CoreFoundation run loop.
+- The version-matched x86 cache resolves this call to SOStartSessionWithOptions:endpoint:reply: on a synchronous proxy. The connection helper references the exact com.apple.loginwindow Mach service. This links the pending request to loginwindow, whose traced instance exits at the missing-owner branch. Whether the request reaches the responder or waits in launchd is still unverified.
+- The staged x86 logind and both matching AOT artifacts lack XML and DER entitlement slots; Apple's exact input has five entries including the session-owner, session-manager and session-agent declarations. A standalone reproduction using the normal translator preserved all five entries. It was not installed or run and is not proof of a runtime fix. Check the exact boot image, upstream build provenance, and service registration before attributing causality.
+- Next discriminate which launchd domain owns com.apple.loginwindow, whether the intended instance ever checks in or receives the startup request, and whether there is evidence of a denial. Keep legitimate login policy and protection checks unchanged. No GUI or physical boot was verified.
+
+### Upstream and build-tool follow-up
+
+- Fetched upstream/main from bbdcec0 to 40c194f without merging the worktree. The change was documentation only. The updated progress notes distinguish single-vCPU full5 desktop from the failed multi-vCPU full4 tests and Mac-built versus SDK-free installer-runtime results. Our Zenbook build log already records macos-sdk runtime b8fda69; an SDK-free runtime is not an explanation for this run.
+- Reproduced a metadata inspection defect: the old m27aot --dump-ents and --dump-ident send already-translated x86_64 inputs through the ARM parser. The import-check signer can receive no metadata when that read fails. Locally separated thin x86_64 signature inspection from ARM-only translation, and bounded the short signature-load-command read. All 24 existing tests passed. A read-only check recovered the same five entries and identifier on Apple's ARM source and the fresh x86 translation, confirmed the old staged x86 file lacks the entries, and verified x86 still fails the ARM-only CFG inspection.
+- This is a verified tooling correction, not a verified authentication or desktop repair. No updated daemon was installed or booted; the independent XPC service-registration question remains open. The code changes and newer handoff edits are local.
+- The staged logind identifier is logind, whereas both the ARM input and the freshly translated x86 file identify as com.apple.logind. This matches the fallback expected when metadata inspection fails, but runtime causation remains unverified. A synthetic thin-x86 regression now runs with the 24 existing Rust tests (25 total passed); no Apple artifact is a test fixture.
+
+### Login endpoint and live process metadata
+
+- The bounded qemu-login-service-endpoint-01 run captured ZPORT and ZPORTEND and reached the 300-second frame. launchctl print showed the system com.apple.loginwindow parent had zero runs and was not running. Its managed Mach endpoint had port 0x0, active 0, watching 1; a distinct UUID-qualified instance was listed. This snapshot does not prove the per-session instance never checked in.
+- The same run used launchctl procinfo on the running logind (PID 92). The guest reported valid code signing and no entitlements, confirming the previously identified build-artifact mismatch at runtime. The session-owner lookup still failed; no responsive desktop was confirmed.
+- Next distinguish the system parent endpoint from the UUID-qualified service and compare normal source-metadata preservation in a controlled build. Do not introduce a synthetic owner, weaken checks, or treat metadata preservation alone as a successful boot.
+- Upstream comparison using the same input: built upstream/main 40c194f in a separate source snapshot and ran 24 tests successfully. Its unmodified metadata reader rejected the same thin x86_64 logind (not arm64); the local patched reader recovered all five source entries. This verifies the reader defect is still present upstream and is not just a stale local compiler. It does not prove boot behavior. The live UUID-specific endpoint test uses a separate offline disposable overlay.
+
+### Live per-session login endpoint
+
+- qemu-login-endpoint-live-01 sampled the UUID-qualified loginwindow instance 24 times. Launch attempts went from 8 to 11. The guest caught three live loginwindow PIDs, but their Mach service reported active = 0 in every sample, including while the job was running. The same endpoint port remained assigned and the prior exit code remained 0. The trace completed, the VM stopped within the cap, and the final frame showed boot text.
+- This rules out a simple absence of the per-session process. It does not prove the service never checked in between samples. Together with the synchronous logind wait and nil session owner, it prioritizes the guest responder/check-in or build provenance over graphics changes.
+- Next, verify how the normal build path can preserve the exact source identity and metadata of the translated daemons, then compare in a disposable VM under unchanged guest policy. Require an observed active endpoint, an actual reply to logind, and a responsive desktop as separate milestones.
+
+### Desktop process metadata comparison
+
+Read-only comparison of the exact 27.3 upstream source tree against the staged x86 tree, using the tested metadata reader:
+
+| Process | Original identifier and entitlement count | Staged identifier and entitlement count |
+| --- | --- | --- |
+| logind | com.apple.logind, 5 (3 session-related) | logind, 0 |
+| loginwindow | com.apple.loginwindow, 103 (5 session-related) | loginwindow, 0 |
+| WindowServer | com.apple.WindowServer, 61 | com.apple.WindowServer, 61 |
+
+The loss is not uniform across the translated desktop stack. The live guest already confirmed the zero count for logind; loginwindow's staged result has not been independently read from a live process. Next verify where the two affected outputs are re-signed and require identity/metadata preservation in the normal build before any controlled boot. Do not change guest policy. No new VM was started for this static check.
+
+### Import-check metadata safeguard
+
+- The build log reports that the import-check stage rewrote 713 of 1,068 translations. Its re-signing path previously treated a failed identifier or entitlement inspection as a missing value and proceeded. That behavior matches the observed fallback identifiers and empty metadata, though it does not prove the login wait is caused by those losses.
+- Added a local safeguard: a failed inspection or unexpected entitlement output now stops the build; successful inspection of a genuinely empty record is still supported. The existing thin-x86 reader correction remains separate. Eight targeted import-check tests passed in WSL, including one new regression; the real-cache test was not run. No image was generated or booted and nothing was pushed.
+- Next verify both daemons' ordinary translated outputs after import-check in isolated staging against the version-matched source identifiers and metadata. Only then use an unchanged-policy disposable guest to assess the login handshake.
+
+### Two-process isolated build verification
+
+Rebuilt only logind and loginwindow from the local version-matched 26C5056a sources using the cached Mac-built runtime. Ran the actual anathema-core import-check implementation on those two files in private staging, with the same Rosetta cache directory, source layer and AOT-path list as the normal build. Import-check changed both files (30 library references and 184 imports made weak in total), so this exercised the post-processing and re-signing step rather than just the reader. Afterward the logind and loginwindow identifiers and all 5 and 103 source entitlement entries respectively matched the original inputs exactly. No image, system or physical disk was written. This verifies the targeted build correction, not whether a guest will accept the outputs or whether the desktop will boot. The next test should use a disposable overlay and the normal staging path, without changing guest security settings.
+
+### Upstream update and disposable metadata staging
+
+- Fetched upstream main from 40c194f to ddc5a3d without merging. Seven commits narrow setup and target preflight to the 26C5056a KDK and add warm-reset reporting for the previous boot's selected display/trial settings. No new guest boot result was reported. Also inspected agent/beta-merge (driver and no-Tahoe integration), agent/core-integrate (core CLI and Mac-built runtime CI), agent/core-notahoe (one KDK), and agent/no-tahoe (beta guide). The branch's normal post-password spinner does not explain this earlier session-init failure.
+- Started one bounded offline virtual staging run, qemu-login-metadata-install-01. The checked package contains only the two outputs already verified after normal import-check. Their bytes are carried read-only; only a new disposable overlay is writable. The staging script requires the existing guest codesign verification on both files and does not change guest policy. Diagnostic markers distinguish carrier start, signature rejection, writable-path rejection, and accepted staging. Staging does not count as a boot or desktop fix.
+- The staging run reached ZMETA_STAGED after both outputs passed the guest codesign strict verification, were copied to normal paths only on the disposable overlay, and were read back byte-for-byte. The staging VM exited. The qemu-login-metadata-boot-01 child cold boot has no carrier and uses a read-only observation job instead of the installer; it does not write the staging disk or change guest policy. No desktop success is implied by staging.
+- The cold boot did not reach the rebuilt login processes. Its serial log stopped after the loader copied the kernel and jumped; the framebuffer still showed the boot-services handoff, and the 300-second run did not reach ZBOOT. It did not test whether the metadata correction fixes login. Reestablish the kernel handoff on a controlled baseline before attributing this stall to either rebuilt file.
+
+### Upstream merged into Zenbook
+
+- Local zenbook-apfs-26c5056a now includes upstream/main ddc5a3d in merge abc62a5. Resolved 15 conflicts in a separate checkout before advancing the branch. The merge preserves both APFS writers, the Zenbook Radeon/HDA/MediaTek probes, the suspend-safe preallocated AMD topology patch list, and upstream warm-reset display reporting. Seven original local edited or untracked files were byte-identical immediately after the fast-forward.
+- The integrated APFS, QEMU report, boot report, core import-check and KDK suites passed 57 targeted tests; one real-cache test was ignored. The merged UEFI loader built. On the actual local branch including the preserved uncommitted edits, import-check passed eight tests and the translator passed 25 tests. No GitHub push and no physical disk write.
+- The previous metadata-preserving cold boot used the previous loader and stopped at the kernel handoff. It did not exercise the rebuilt login components. The merged loader is not yet boot-tested; use a fresh virtual baseline to separate handoff reliability from the later login test.
+- Built the merged release loader (SHA-256 e68d9ec1fc833ebb3ba84c9a16cb1750f102025f57353e2f1fde0a6e7b1535) and verified it byte-for-byte after replacing only BOOTX64.EFI on a copied virtual ESP. The offline qemu-merged-loader-baseline-01 run uses the original virtual APFS/GPT contents as read-only backing, no staged metadata replacements and no physical drives. It isolates whether the merged loader reaches kernel/userspace on the existing baseline within five minutes.
+- The merged-loader baseline reached launchd and Early boot complete; its late frame was still boot text, with no responsive desktop. The separate qemu-merged-loader-metadata-02 test was then prepared against the actual staged virtual ESP rather than assuming it matched the pre-stage baseline. Replacing only the merged loader changed ten 64 KiB regions; the complete test ESP readback matched the prepared ESP. The new child retains the validated login components and read-only diagnostics without a carrier or physical disk. This run must prove that the patched processes start, the endpoint activates, and the GUI responds before calling the desktop fixed.
+- First observed successful session-owner handoff: on qemu-merged-loader-metadata-02, logind PID 106 returned from SOStartSessionWithOptions with 0x186a4, where baseline logind stayed blocked. loginwindow PID 140 received and retained a non-null session owner from sessionOwnerForNewSessionWithAuditSessionID, where baseline repeatedly got nil and exited. The early frame still showed boot text. These are guest session milestones only; GUI and user input remain unverified.
+
+### First visible and responsive QEMU login screen
+
+- In qemu-merged-loader-metadata-02, both rebuilt files ran with valid signing and nonempty source metadata according to guest procinfo; both jobs were running with no recorded exit. The native session request returned and Login Port Juggler retained a non-null owner. Loginwindow started SecurityAgent and posted loginUIUp.
+- At the 180-second frame the guest displayed the macOS password screen for the synthetic test account. Virtual Tab changed focus visibly (the password-entry control gained or lost the blue focus ring across the before/after frames). This verifies a drawn login screen and input, not authentication, Finder, Dock, or the desktop. No password was read, sent, or entered. The run inherited the manual-login diagnostic overlay chain.
+- Next check a normally authenticated boot. Prefer an isolated staging copy based on the original test image and its existing login configuration, rather than altering authentication settings on this diagnostic chain. If standard manual login is needed, have the user enter the existing test password directly in a visible VM; do not put it in chat, shell history, or Git. All subsequent VM launches remain offline and bounded, with physical drives excluded.
+- Started qemu-merged-loader-original-config-stage-01 from the merged-loader baseline, whose APFS backing is the original test image rather than the manual-login experiment chain. The only diagnostic overlay change is the already-tested staging job for the two built and verified files; no preference or account setting was changed. Require ZMETA_STAGED and a stopped VM before testing a separate cold boot.
+
+- The original-configuration staging run reached ZMETA_STAGED: both rebuilt services passed the guest's signature check and were staged on the virtual overlay. The follow-up qemu-login-desktop-check-01 cold boot uses a read-only diagnostic in place of the staging job, no carrier, and the original login preferences. Its five-minute outcome is pending. No physical drives are attached.
