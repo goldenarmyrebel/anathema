@@ -2,6 +2,56 @@
 
 Last checked: 2026-12-13
 
+## Recovery and Stambha test results
+
+Updated 2026-12-13. The results below supersede the earlier note that a compatible Recovery candidate had not yet been located. The Seagate was not connected to any of these VMs and was not rewritten. QEMU Recovery tests are capped at five minutes; do not rebuild the full system just to repeat the same test.
+
+### Tahoe Recovery in Anathema
+
+- Apple's standalone Intel Recovery download was 916 MiB. The downloaded image matched Apple's signed chunk list. It expands to a 2.49 GiB virtual disk with an HFS+ `macOS Base System` partition. Its own `SystemVersion.plist` reports Tahoe 26.6.2, build `25G83`. This is not Golden Gate or the APFS BaseSystem used by upstream's documented install helper.
+- The WSL-only test used Anathema's pinned UEFI loader `b566604`, with its AMD boot path, the 27.2.1 kernel from KDK `26B131`, and a separate collection using `25G342` and `26B131` kexts. The newly linked collection did not match the upstream reference checksum. No OpenCore and no latest Zenbook-specific Radeon/MediaTek changes were used. The 27.3 system image was not rebuilt.
+- The five-minute VM reached the Recovery graphical session. Serial output showed Installer Progress and Language Chooser (PID 144) starting. The last saved frame at 280 seconds was identical to the 100-second frame: Apple logo and progress bar, no visible Language Chooser or working menu. The runner stopped the VM on schedule. This is evidence that Recovery starts and draws, not proof that it is interactive or that 27.3 works.
+- Logs and frames: WSL build output, `qemu-recovery-20261213/recovery-prep.log`, `recovery-serial.log`, and `recovery-*.ppm`. The [TUF fork's Recovery notes](https://github.com/Giovix92/anathema/blob/main/tools/m27/tuf-recovery.md) document a Bluetooth-related chooser wait and a separate USB input issue. Those are leads, not confirmed causes here. Next comparison: change only the Bluetooth service in a disposable Recovery overlay, run at most five minutes, and require a visible chooser that responds to input. If that fails, trace what the chooser is waiting on before changing drivers.
+
+### Golden Gate 27.3 Recovery compatibility check
+
+- [Apple's 27.3 beta 3 build](https://developer.apple.com/news/releases/release-20261130d), `26C5056a`, has a UniversalMac restore archive. A range-only read from the Apple CDN inspected the ZIP directory and `BuildManifest.plist` using 2,000,888 bytes. The manifest identifies macOS 27.3 and lists Apple Silicon Mac targets. The Recovery-named ZIP members were firmware graphics; the Recovery manifest entries were RecoveryMode firmware graphics. No separately named Intel `BaseSystem` or drop-in x86 Recovery disk was exposed in that inspection. That does not mean the archive contains no Recovery components elsewhere.
+- The checked IPSW is Apple Silicon restore media, not something the current x86 Anathema loader can boot as-is. This was a compatibility test, not a QEMU boot. The full archive was not downloaded. Keep the Tahoe Recovery control separate from the assembled Golden Gate image.
+
+### Stambha comparison
+
+- The [Stambha 0.6.5 release](https://github.com/garvitsurana271/stambha/releases/tag/v0.6.5) was checked in a separate, offline QEMU VM with only its released EFI loader and a disposable virtual FAT disk. The loader launched, initialized the virtual display, and stopped at its configuration check (`0x11`): no system, host-check, install, or storage-check entry was configured. No macOS guest was booted or installed, and no physical device was attached. Logs and frames are in `qemu-stambha-smoke-20261213/`.
+- Stambha translates ARM at runtime; Anathema uses an x86 kernel and translates some user-space programs ahead of time. The loader smoke test is not a performance comparison. Keep Anathema as the primary path. Stambha's experimental MT7925 support and reported AMD laptop speaker output are references, not proof of support for this Zenbook's speakers, built-in mic, or Radeon acceleration.
+
+## Current handoff: QEMU installer and Recovery investigation
+
+Updated 2026-12-13. This section supersedes earlier notes about the USB being unwritten and about the expected first screen. The hardware inventory and historical runs below remain useful.
+
+### Verified state
+
+- The experimental macOS 27.3 (26C5056a) image was written to the external Seagate and passed the writer's readback verification. That verifies the write, not a successful bare-metal boot. Do not rewrite or reflash the Seagate for these tests. Do not write to the internal Windows SSD.
+- The Seagate staging tree and the QEMU descriptor used the same APFS payload, `net-apfs.img`. That payload is an assembled macOS system built with a test-autologin profile, not a dedicated Apple Recovery BaseSystem image. Core's USB writer describes the intended live first screen as the Anathema installer; we have not verified that this assembled profile actually launches it.
+- The Seagate uses `anfb=5`. The newer power-service and login traces used `anfb=1`. The earlier `net-display.log` run used `anfb=5` and still ended on boot text after five minutes. No installer, login screen, or authenticated desktop was verified.
+- The single-vCPU 20-minute baseline showed a `PerfPowerServices` CPU warning. A one-block disposable QEMU overlay disabled that job and suppressed the warning, but the second 20-minute run still ended on boot text. This is not the desktop fix.
+- A separate login trace showed `WindowServer` and `logind` running in all three samples. The system and per-session `loginwindow` jobs were registered but had no running PID in those samples. Asking launchd to start the system job spawned it once (PID 300); it exited with status 0 without opening a user session. That does not show why the per-session handoff failed, and a login screen is not the correct first-screen criterion for installer media. Generic `dyld` file-open errors also appear for jobs that continue, so those lines alone are not a root cause.
+- The redundant Windows raw USB export was removed only after verifying it was not a QEMU backing file and the Seagate readback had passed. It freed 35.76 GiB (36.41 to 72.16 GiB free at that check). The installer cache, original APFS and QEMU backing files, diagnostic logs, and physical USB were retained.
+
+### Next test: Recovery as a comparison
+
+1. Check the current build and cache for a compatible Apple Recovery BaseSystem and verify its provenance and version before use. A compatible local image has not yet been confirmed. Do not reuse another project's Tahoe image as if it were part of this 27.3 build.
+2. Boot Recovery separately in disposable QEMU storage, keeping the firmware, display and input settings as close as possible to the current USB test. Success means a visible, responsive Recovery menu or Terminal; boot text, a cursor or a running WindowServer does not count. No full-sized second system image is needed for this comparison if suitable Recovery media is available.
+3. If Recovery draws, focus on the assembled root's installer/user-space startup and check the actual installer entry point. If it fails at a similar stage, investigate the boot and display initialization shared by both tests. Do not install onto a real disk to diagnose this.
+4. [Giovix92's bare-metal Anathema fork](https://github.com/Giovix92/anathema) is a reference: it reached Recovery on an ASUS TUF A15 with Radeon 680M, and used Recovery to stage and write the system when the normal installer refused to run. Its desktop had no Radeon acceleration. It used a 27.2.1 kernel and Tahoe userspace, not this image.
+
+Logs and frames are in the existing WSL build output under `qemu-graphics-wake-20261213/`, `qemu-graphics-perfpower-20261213/`, `qemu-login-trace-20261213/`, and `qemu-login-trigger-20261213/`.
+
+### Zenbook hardware priorities and code provenance
+
+- Built-in speakers and the built-in microphone are both required after a reliable desktop boot. Verify speaker playback and a clear mic recording separately after a cold boot. Windows reports the Realtek microphone array, but its capture path in macOS is not verified.
+- Windows enumerates both ASUS FHD and IR cameras as USB Video Class interfaces on `3277:0059` (FHD interface 00, IR interface 02). Test the standard FHD camera on real hardware before considering a custom driver; IR is a separate test.
+- The Radeon 880M firmware framebuffer is the first display milestone. Metal is separate. [The Strix Point reference project](https://github.com/Shrewdzl/strix-point-radeon-macos) reports Metal on a different 880M laptop with macOS 26 and OpenCore; it does not establish compatibility with the Zenbook, Anathema, or 27.3. The reference checkout stays local. Its acceleration bridge and Metal layer have noncommercial terms. Review provenance and license compatibility before pushing to a fork or opening any PR; do not publish code with unclear or incompatible terms.
+- The MT7925 work is only a device/firmware-identification probe, not an operational Wi-Fi driver. The Seagate has the earlier kernel collection, not the newer Radeon 880M framebuffer handling or MediaTek probe.
+
 ## Current boot investigation
 
 **Latest result (net-display.log, 300 seconds)**. The combined fix reached launchd early boot completion, continued through PID 483 and survived the previous sandbox_check_network crash window. The test harness stopped QEMU on schedule. No PID 1 panic or ignition shutdown was observed. WSL briefly timed out with 0x8007274c and recovered without a restart. The final net-300.ppm still showed verbose boot text with a pointer. No desktop or autologin was verified. Keep physical media untouched.
@@ -26,6 +76,26 @@ Work in WSL Ubuntu-22.04 under /home/rebel/anathema-output/zenbook-apfs-26C5056a
 2. Adding bridge-model=x86legacyap to xboot alone failed in bridge-test.qcow2. Reverted the experiment. The public SDK used reserved IOPlatformExpert slots 5 and 6. AnathemaPlatform had unresolved stubs at virtual offsets 0x980 and 0x988. The first returned false for hw.target. In anathema-kc/src/link.rs, resolve these for net.summyt.anathema.acpi to the kernel IODTPlatformExpert getTargetName and getProductName methods. Bumped LINK_REV to 5. The 28 KC tests passed. A clean link with the original kexts in vt-relinked/xkc.bin matches the test overlay byte for byte. Other unrelated unresolved imports remain.
 3. vt-test.qcow2 with original loader passed early boot twice. Preboot lookup still logged error 1 but launchd continued. Both vt-probe.log and vt-display.log show launchd SIGSEGV in sandbox_check_network+0x2e at address 0x20, frame 2 image+0x226586. The guest panicked after PID 1 exited. No desktop.
 4. ARM launchd at 0x10001a184 copies the 32-byte audit token before passing its address in x0. x86 expects it on the stack. Added typed bridge iK^v^ci^v to tools/m27/aot/src/bridge.rs. All 24 AOT tests passed. Built launchd-net.x86 with WSL tools/m27/aot/target/release/m27aot, the existing SDK runtime and original entitlements. The compiler warned about runtime timestamps. The asset directory still has the previous compiler. Retest before regenerating the whole AOT set.
+
+## Hardware report: ASUS Zenbook S 16 (UM5606WA)
+
+Inventory captured on 2026-12-13 from the laptop's Windows SMBIOS, storage and Plug and Play records. These results describe this machine, not every Zenbook S 16 configuration.
+
+| Component | Observed on this laptop |
+| --- | --- |
+| Model and firmware | ASUS Zenbook S 16 UM5606WA; BIOS `UM5606WA.321`, dated 2025-10-13. Windows did not report a more specific retail SKU. |
+| CPU | AMD Ryzen AI 9 365, 10 cores / 20 threads. |
+| Integrated GPU | AMD Radeon 880M; PCI `1002:150e`, revision `c4`, subsystem `1043:1df3`. |
+| Memory | 24 GiB installed (23.12 GiB usable in Windows); SMBIOS reports LPDDR5 at 7500 MT/s. |
+| Internal SSD | 1 TB NVMe, model `MTFDKBA1T0QFM-1BD1AABGB`. |
+| Internal display | Panel ID `SDC41AF`; Windows was running it at 2880 × 1800 and 60 Hz at capture. This is the active mode, not a measured maximum. |
+| Touchscreen and touchpad | ELAN touchscreen on I²C HID, ACPI ID `ELAN9008`; ASUS Precision Touchpad on I²C HID, ACPI ID `ASUF1209`. |
+| Wireless | MediaTek MT7925 Wi-Fi 7, PCI `14c3:7925`, subsystem `1a3b:6370`; MediaTek Bluetooth, USB `13d3:3608`. |
+| Audio | AMD onboard HDA controller `1022:15e3`, subsystem `1043:1df3`; Realtek codec `10ec:0294`. Radeon display audio is a separate PCI function, `1002:1640`. |
+| USB4 and battery | AMD USB4 host routers `1022:151c` and `1022:151d`; ACPI control-method battery `PNP0C0A`. |
+| Inventory environment | Windows 11 Home Insider Preview, build `26340`. |
+
+The Radeon, ELAN touchscreen and ASUS touchpad are separate validation targets. Windows enumeration confirms the devices are present; it does not establish Anathema support. The QEMU VGA tests do not validate Radeon acceleration, physical touch input, Wi-Fi, audio, suspend/resume or brightness on the laptop.
 
 ## Hardware probes
 
@@ -165,3 +235,13 @@ The AOT step logged `1068 recompiled, 0 left out`, using `/home/rebel/anathema-b
 ## Sensitive data
 
 Recovery-key values from the pasted conversation are intentionally omitted. Do not copy them into project files, logs, or commits.
+
+
+## Follow-up: Tahoe input and Golden Gate Recovery
+
+- **Tahoe Recovery control (25G83):** Using the same Anathema loader, display, and virtual USB configuration as the baseline, a small disposable QCOW2 over the HFS+ disk disabled only the Bluetooth launch job and removed its advertised services. The guest passed the Apple progress screen and displayed Recovery's keyboard/mouse setup by the 80-second frame. Mouse movement and Return did not advance it; the 280-second frame was still input setup. QEMU stopped at the five-minute limit. This is evidence for the Bluetooth workaround, not an interactive Recovery menu or a Radeon 880M test.
+- The current kernel collection does not list the four USB HID additions used in the [TUF fork](https://github.com/Giovix92/anathema/blob/main/tools/m27/tuf-recovery.md). All four are already in the local kernel development kits. The Tahoe control's next test would confirm virtual USB input, without changing the original disk.
+- **Golden Gate 27.3 (26C5056a):** Follow-up inspection of Apple's BuildManifest found the Apple Silicon BaseSystem under the opaque member name 022-22857-043.dmg.aea. Downloaded only that member to cloud storage from the official Apple archive, not to the Zenbook. Verified 1,308,622,848 bytes, ZIP CRC32 c35af3c4, and SHA-256 14e772d409507e675b1732e19caa198ad5300f96ba8c75813cf47737cca3d23f. This corrects the earlier filename-based inventory: Apple Silicon Recovery exists in the IPSW; no Intel Recovery image was identified.
+- **Golden Gate port status:** The assembled 27.3 Intel root already contains a translated x86_64 Language Chooser. It lacks the recoveryosd launch job and the System/Installation/CDIS tree, so it is not Recovery. The stock helper still builds Intel Tahoe Recovery. The [HAO experiment](https://github.com/lythka/hao/tree/main/internal/install/recovery/gg-recovery) reports a shell on 27.2.1 with OpenCore, not a working GUI or a 27.3 Anathema test. For a focused 27.3 port, inventory the extracted Recovery-only executables and dependencies first, then target a serial shell under the version-matched Anathema kernel before attempting the GUI. No Golden Gate Recovery boot is verified.
+- **Golden Gate archive opened:** Apple's published archive metadata led to its public key service. Using the official key, opened the image off the Zenbook and verified its own SystemVersion.plist reports 27.3 (26C5056a). The Recovery daemon, Springboard, Language Chooser, and WindowServer inside this BaseSystem are thin arm64e. The Recovery launch job points to /usr/libexec/recoveryosd; direct dependencies include RecoveryOS, IASUtilities, IASUtilitiesCore, CoreRepairBase, and SkyLight. Start with a one-binary translation test for this daemon before attempting to assemble a bootable image.
+- **Golden Gate daemon translation:** Verified the original recoveryosd from 26C5056a and translated it with Anathema m27aot and Clang 18. Independently confirmed the output is a thin x86_64 Mach-O (SHA-256 02cf818f67eece065213841b572683a518c4dfa22d6cbe40e348037c1b5fd184). This was compile-only and used the cached runtime, which generated a stale-runtime warning. Comparing all 15 direct library install names against the x86_64 cache image table and staged filesystem found 14 present and CoreRepairBase missing. A daemon-only overlay cannot show a working Recovery startup until that required dependency is supplied compatibly. No Golden Gate guest boot was attempted. Keep Apple input/output binaries and diagnostic disk images out of Git.
