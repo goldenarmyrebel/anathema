@@ -4,8 +4,8 @@ name: runtime objects
 # ships exactly these files (rt.manifest pins them to the commit) and anathema-core refuses any other build.
 on:
   push:
-    branches: [main]
-    paths: ["tools/m27/aot/**", "tools/m27/rt-manifest.sh"]
+    branches: [zenbook-runtime-ci]
+
   workflow_dispatch:
 
 jobs:
@@ -21,3 +21,4 @@ jobs:
           name: m27aot-rt-${{ github.sha }}
           path: ${{ runner.temp }}/rt
           if-no-files-found: error
+
