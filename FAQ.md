@@ -12,36 +12,35 @@ Short answers for people who just found the project. For the technical details, 
 
 ### What is Anathema?
 
-A research project that boots **macOS 27 on an ordinary PC with its own boot loader**. The loader (`anathema-xboot`, a UEFI application on a USB stick) starts Apple's real Intel macOS 27.3 kernel, gives it a kext collection we link ourselves, and brings up Apple's real userspace on top. It doesn't use OpenCore or Clover.
+Anathema is a research project for x86_64 PCs. Its UEFI loader starts Apple's Intel kernel without OpenCore or Clover. The project builds a matching kext collection and userspace from macOS 27.3 (26C5056a).
 
-### Does it boot macOS?
+### What boots today?
 
-**Partly. There is no desktop or installer yet.**
+The [progress table](PROGRESS.md#where-it-stands) separates QEMU tests from reports on physical PCs. A single-CPU QEMU run reached Finder, the menu bar and a Dock with icons using 27.3 programs in place of all former Tahoe stand-ins. Spotlight's indexing service still crashed. Multi-CPU tests on a previous image failed before the desktop.
 
-* In QEMU the kernel, our kext collection, launchd and Apple's recovery environment boot and stay up. WindowServer now starts there too, and recovery reaches its "connect a keyboard or mouse" setup screen (this needs a fix that is not merged yet and a QEMU-only workaround).
-* First tests on a real PC (AMD Ryzen) have started. There the kernel boots and launchd and most daemons start, but WindowServer did not. The newer fixes have not been tried there, so there is no installer screen, no desktop and no apps yet.
+### Is it running on real hardware yet?
 
-The [Where it stands section of the README](README.md#where-it-stands) has the exact details and is kept up to date.
+The Dell OptiPlex 9020 passed its earlier kernel panic. The tester reached a desktop and the installer agreement after typing a password on an older image. The HP report covers recovery, and the Ryzen report stops before a desktop. See [tested machines](docs/hardware.md#tested-machines) before comparing results.
+
+### What still needs testing?
+
+The next questions are whether the current 27-only image reaches a desktop on real Intel and AMD PCs, whether the installer can complete a native install and reboot, and which devices work on each board. Seeing an app's process in a log only confirms it started. A screenshot or interaction test tells us whether its window works.
 
 ### Is this a Hackintosh?
 
 Close, but built differently. A Hackintosh also runs Intel macOS directly on PC hardware, but it uses a community boot loader such as OpenCore. Anathema has its own loader, written for this project. It patches the kernel and fills in what a Mac's firmware would normally provide (device tree, boot arguments, small stand-ins for pieces like AMFI and the Sandbox policy).
 
-### Which macOS version?
+### Where does the Intel code come from?
 
-macOS 27.3: the Intel kernel `xnu-13432.61.2` (build 26C5056a), with Intel kexts from the Tahoe and macOS 27 Kernel Debug Kits, and the x86_64 recovery environment (BaseSystem).
-
-### What is the current blocker?
-
-WindowServer, the process that draws the screen. On real hardware, launchd's attempt to start it fails with errno 2 ("no such file or directory"). The suspected cause is that the macOS 27 kernel is running with a userspace from a different build. That is not confirmed yet. In QEMU, a separate WindowServer hang and crash are fixed, and recovery is now waiting for a keyboard and mouse. After that come the graphics driver and the installer itself. See [TODO.md](TODO.md).
-
-### When will it boot to a desktop?
-
-There is no date. Keyboard and mouse input, and WindowServer on real hardware, come first, then graphics, then the installer.
+The 27.3 Kernel Debug Kit supplies the Intel kernel and Apple kexts. The Rosetta cryptex contains an x86_64 shared cache, and some programs still include Intel code. The build runs [m27aot](tools/m27/aot/) on selected arm64e-only programs, including `launchd`, Finder and the Dock.
 
 ### What happened to the arm64 translation idea?
 
-Anathema started as an attempt to run the *arm64* macOS kernel on a PC by translating its instructions to x86-64. That work is still in the repo as a research track (described in the README). It reaches the point where the kernel tries to start launchd and stops there. The native Intel path is where the progress is.
+The old experiment translated an arm64 **kernel** at runtime. Its crates remain in Git history. Today the kernel runs natively and the build translates **userspace** programs ahead of time. See the [boot path](ARCHITECTURE.md#boot-path).
+
+### Will Apple Software Update work?
+
+Treat the image as pinned to 26C5056a. Replacing patched files or the shared cache can break the next boot.
 
 ### Is it related to Stela?
 
@@ -51,37 +50,25 @@ No. Stela is a separate project. Anathema looked at it only for ideas, contains 
 
 ### Can I try it on my PC?
 
-Only as a tester, not as a normal user. You build a USB stick with the scripts in `tools/` (on Windows, `anathema-setup` builds the stick for you). The stick boots to boot text on screen and stops short of the installer. Reports from real hardware are very welcome in the Discord `hardware-support` channel.
+Use a spare machine and disks you can erase. The [tester guide](docs/install.md) explains the build paths and how to stop at a boot test. The Windows setup tool alone cannot produce the full desktop installer.
 
-### Do I need my own copy of macOS?
+### Is there a download?
 
-Not by hand: the repo contains no Apple software, and the tools download what they need. Please don't share Apple files in issues or in the Discord.
+The repository contains source and build tools. You supply Apple media separately. The [27.3 pipeline](tools/m27/r273/pipeline/) is on `main`. Some scripts still request old inputs, so check the [build limitations](docs/install.md#building-the-stick) before starting.
 
 ### Can I build it on a Mac?
 
-Yes. The loader cross-compiles to UEFI on any machine, including Apple silicon Macs, and the unit tests run there too:
-
-```
-cargo build --release -p anathema-xboot --target x86_64-unknown-uefi
-cargo test --workspace --exclude anathema-boot
-```
-
-`tools/xrun_esp.sh` boots a stick image in QEMU on macOS or Linux.
+You can [cross-compile the UEFI loader and run host tests](README.md#build-and-test) on a Mac. Assembling a root from a running Mac requires the matching 27.3 build.
 
 ## Hardware
 
 ### Which CPUs work?
 
-* **Intel**: Haswell to Cascade Lake, tested in QEMU.
-* **AMD**: the loader detects it and patches the kernel's CPU identification and timing. It runs on one core only for now, both in QEMU and on the real PC. Multi-core on AMD is an open task.
+The loader has Intel and AMD paths. Check the [hardware reports](docs/hardware.md) for the exact boards, image versions and CPU counts. The desktop pipeline sets `cpus=1`.
 
 ### Will my GPU / Wi-Fi / Ethernet / sound card work?
 
-Here macOS talks to your real hardware directly, so every device needs a macOS driver (kext).
-
-* **Storage and USB**: AHCI (SATA), NVMe, USB and USB mass storage are in our kext collection.
-* **Graphics**: boot text uses your PC's standard UEFI framebuffer, which works on any card that shows a boot screen. Accelerated graphics is in progress through the NVIDIA driver by NullMoth (RTX 20/30/40/50, separate noncommercial license).
-* **Wi-Fi, audio and Bluetooth**: not started.
+Check the [device notes](docs/hardware.md#devices). A desktop can use software rendering, and a driver in the source tree may be missing from your image.
 
 ### Will iCloud, iMessage or the App Store work?
 
@@ -89,27 +76,15 @@ That idea is parked. Apple services check the machine's identity, and making one
 
 ### Can it install to my internal SSD?
 
-Not yet. Anathema boots from the USB stick. Installing to an internal drive is planned, with strict safety rules. See the [install write-up](https://github.com/riftaway7-code/anathema-ideas/blob/main/writeups/install-to-internal-drive.md).
+The experimental installer can erase an internal disk and copy the system to it. The Dell report shows the agreement sheet. It does not establish that the copy completed or that the destination booted. Read the [installer warnings](docs/install.md#the-installer-app) first.
 
 ## Trust, safety and legal
 
-### The README says it is "fully vibe coded". What does that mean?
-
-Every line was written by an AI (Claude Code) under a human's direction. The maintainer says this up front so nobody mistakes it for audited code. It has bugs.
-
-What keeps it honest:
-
-* the loader's kernel patches (nearly all of them) check the bytes they expect before writing, and are skipped if they differ;
-* unit tests for the file parsers, the kext collection linker and the setup tool run on any machine;
-* outside reviews are welcome. Open an issue if you find something.
-
-Read it as a research log that happens to work, not as a product.
-
 ### Is it safe to run?
 
-* The **loader** reads its files from the USB stick and writes a short `boot.log` back to the stick (CPU, framebuffer and memory map details, no personal data).
-* Once the kernel is running, **macOS has real storage drivers and can see your internal disks**, just like on a Mac. Nothing in Anathema is meant to write to them, but this is untested research code. Back up or unplug drives you can't afford to lose.
-* **anathema-setup** (the Windows tool that prepares the USB stick) **erases the disk you pick**. It also lets you pick external USB SSDs and hard drives up to 256 GB, not only sticks. **Unplug every USB drive except the stick** before you start, and check the model and size on the Review screen.
+This is unaudited research code developed with AI assistance. The [loader relaxes security checks](ARCHITECTURE.md#security-limitations), including trusting entitlements without verifying signatures. Keep personal accounts, secrets and valuable data off the test system.
+
+The kernel has storage drivers and can see internal disks. Writing USB media and installing to a target are separate destructive operations. Back up your data and disconnect drives you want to protect.
 
 ### Is it legal?
 
@@ -117,24 +92,24 @@ Anathema contains no Apple code, firmware or images. Apple's license for macOS s
 
 ### What is the license?
 
-MIT, with one exception: `crates/anathema-rt/src/aesdev.rs` follows the behaviour of a file from QEMU, which is GPL-2.0-or-later, so that file should be treated as GPL-2.0-or-later. Add-ons such as the NullMoth NVIDIA driver keep their own licenses. See the README's "Credits and license" section.
+MIT. Add-ons such as the NullMoth NVIDIA driver keep their own licenses. See the README's "Credits and license" section.
 
 ## Helping
 
 ### How can I help without writing code?
 
-* **Hardware reports.** Boot the stick on your PC and share your board, CPU and GPU, a photo of the screen where it stops, and the `boot.log` it leaves on the stick.
+* **Hardware reports.** Boot the stick on your PC and share your board, CPU and GPU, a photo of the screen where it stops, and a reviewed [boot report](docs/boot-report.md) if available. See [docs/hardware.md](docs/hardware.md#reporting-your-hardware).
 * **Ideas.** Add them to the [ideas repo](https://github.com/riftaway7-code/anathema-ideas). Check the index first, and if your idea is already there, add a +1 to that file instead of a new one.
 * **Docs.** If something in the README or this FAQ confused you, say so. That's a bug too.
 
 ### How can I help with code?
 
-* Read the [Where it stands section](README.md#where-it-stands) for the current problem, and pick a task from [TODO.md](TODO.md).
-* Run the tests (`cargo test --workspace --exclude anathema-boot`) and add more. Parsers and the kext collection linker are good places to start.
+* Read the [Where it stands section](README.md#where-it-stands) for the current problem, and pick a task from [PROGRESS.md](PROGRESS.md).
+* Run the [host tests](CONTRIBUTING.md#quick-start) and add more. Parsers and the kext collection linker are good places to start.
 * Open an issue before big changes, so work doesn't overlap.
 
 ### How do I follow along?
 
 * **Watch the GitHub repo** (Watch → Custom → Releases, or All Activity if you want every commit).
 * **Join the Discord** for the weekly devlog and announcements.
-* The README's **Where it stands** section is the source of truth for how far it boots.
+* [PROGRESS.md](PROGRESS.md) tracks results and open problems.

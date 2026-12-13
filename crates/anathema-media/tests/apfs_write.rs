@@ -1,7 +1,7 @@
-// Round trip: build an image with apfs_write, read it back with the crate's own reader.
+// Round trip: build an image with apfs_tree_write, read it back with the crate's own reader.
 use anathema_media::apfs::{open_image, Container};
 use anathema_media::apfs_tree::parse_manifest;
-use anathema_media::apfs_write::{self, Data, Ent, Ino, Kind, Opts, Tree};
+use anathema_media::apfs_tree_write::{self, Data, Ent, Ino, Kind, Opts, Tree};
 use anathema_media::readat::FileAt;
 
 fn tmp(name: &str) -> std::path::PathBuf {
@@ -58,11 +58,11 @@ fn sample() -> Tree {
 #[test]
 fn write_then_read_back() {
     let tree = sample();
-    let uuid = apfs_write::parse_uuid("117AD55B-698C-4DC9-BD99-2B66D567A99E").unwrap();
+    let uuid = apfs_tree_write::parse_uuid("117AD55B-698C-4DC9-BD99-2B66D567A99E").unwrap();
     for gpt in [false, true] {
         let img = tmp(if gpt { "gpt.img" } else { "raw.img" });
         let o = Opts { size: Some(64 << 20), vol_uuid: uuid, nx_uuid: [7; 16], volname: "M27".into(), case_sensitive: false, role: 0, gpt };
-        apfs_write::write(&tree, &img, &o).unwrap();
+        apfs_tree_write::write(&tree, &img, &o).unwrap();
         let c = if gpt { open_image(&img).unwrap() } else { Container::open(Box::new(FileAt::open(&img).unwrap())).unwrap() };
         let vols = c.volumes().unwrap();
         assert_eq!(vols.len(), 1);

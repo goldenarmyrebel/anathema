@@ -18,9 +18,17 @@ required-features = ["gui"]
 name = "anathema-esp"
 path = "src/bin/esp.rs"
 
+[[bin]]
+name = "anathema-setup-tui"
+path = "src/bin/tui.rs"
+
 [dependencies]
 anathema-kc = { path = "../anathema-kc" }
 anathema-media = { path = "../anathema-media" }
+crossterm = "0.28"
+ratatui = "0.29"
+
+[target.'cfg(windows)'.dependencies]
 eframe = { version = "0.33", default-features = false, features = ["glow", "default_fonts"], optional = true }
 
 [features]
@@ -39,9 +47,3 @@ features = [
     "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",
 ]
-
-[profile.release]
-opt-level = "s"
-lto = true
-codegen-units = 1
-strip = true

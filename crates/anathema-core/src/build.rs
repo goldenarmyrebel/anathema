@@ -3,7 +3,7 @@
 //! stamp in OUT/.done and is skipped on the next run while its inputs are the same.
 
 use crate::{ev, fail, fetch, kc, payload, root, Args};
-use anathema_media::{apfs_tree, apfs_write, m27};
+use anathema_media::{apfs_tree, apfs_tree_write, m27};
 use anyhow::{Context, Result};
 use serde_json::json;
 use sha2::{Digest, Sha256};
@@ -194,20 +194,20 @@ pub fn run(a: &Args) -> Result<()> {
             Some(s) => s.parse::<u64>().context("--size is a number of bytes")?,
             None => container_size(bytes),
         };
-        let vol_uuid = apfs_write::random_uuid(source_id.as_bytes());
-        let opts = apfs_write::Opts {
+        let vol_uuid = apfs_tree_write::random_uuid(source_id.as_bytes());
+        let opts = apfs_tree_write::Opts {
             size: Some(size),
             vol_uuid,
-            nx_uuid: apfs_write::random_uuid(&vol_uuid),
+            nx_uuid: apfs_tree_write::random_uuid(&vol_uuid),
             volname: "M27".into(),
             case_sensitive: false,
             role: 0,
             gpt: false,
         };
         let part = apfs.with_extension("img.part");
-        let r = apfs_write::write(&t, &part, &opts)?;
+        let r = apfs_tree_write::write(&t, &part, &opts)?;
         std::fs::rename(&part, &apfs)?;
-        std::fs::write(&uuid_file, apfs_write::fmt_uuid(&vol_uuid).to_uppercase())?;
+        std::fs::write(&uuid_file, apfs_tree_write::fmt_uuid(&vol_uuid).to_uppercase())?;
         ev::log(format!("{} files, {:.1} GB, container {} GiB", r.files, r.data_bytes as f64 / 1e9, size >> 30));
         Ok(())
     })?;

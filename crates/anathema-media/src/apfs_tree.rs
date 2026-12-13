@@ -3,7 +3,7 @@
 //! flags and xattrs survive on hosts that cannot store them); the directory
 //! tree supplies file contents. Format: see APFS-WRITER.md.
 
-use crate::apfs_write::{Data, Ent, Ino, Kind, Tree};
+use crate::apfs_tree_write::{Data, Ent, Ino, Kind, Tree};
 use anyhow::{bail, ensure, Context, Result};
 use base64::Engine;
 use std::collections::HashMap;

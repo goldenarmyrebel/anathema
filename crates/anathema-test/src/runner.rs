@@ -156,7 +156,7 @@ pub fn prepare_esp_image(
     ];
     // `anathema-setup/build.rs` requires `ANATHEMA_EFI` on Windows builds.
     let step = run_command_step(
-        "prepare KDKs & build ESP image",
+        "prepare KDK & build ESP image",
         "cargo",
         &args,
         repo_root,
@@ -176,25 +176,6 @@ pub fn run_test_suites(repo_root: &Path, efi_path: Option<&Path>) -> Vec<StepRes
     ];
     for (name, args) in cross_suites {
         results.push(run_command_step(name, "cargo", args, repo_root, &[]));
-    }
-
-    let unix_suites: [(&str, &[&str]); 2] = [
-        ("anathema-xlat tests", &["test", "-p", "anathema-xlat"]),
-        ("anathema-rt MMU/memory tests", &["test", "-p", "anathema-rt", "--test", "mmu_and_memory"]),
-    ];
-    for (name, args) in unix_suites {
-        if cfg!(windows) {
-            results.push(StepResult {
-                name: name.to_string(),
-                command: format!("cargo {}", args.join(" ")),
-                status: StepStatus::Skipped,
-                duration: Duration::ZERO,
-                summary: "skipped on Windows: Design A runtime requires Unix mmap/sigaction".to_string(),
-                output: String::new(),
-            });
-        } else {
-            results.push(run_command_step(name, "cargo", args, repo_root, &[]));
-        }
     }
 
     match efi_path {

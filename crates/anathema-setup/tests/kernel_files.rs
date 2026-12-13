@@ -35,7 +35,7 @@ fn stamp_mismatch_forces_rebuild() {
     let cache = temp("stale");
     seed_cache(&cache, "an older setup");
     let err = prepare_with(&cache, u64::MAX, &mut refusing_fetch(), &mut |_, _| {}, &mut |_| {}).err().unwrap();
-    assert_eq!(err, "fetch called for 25G342");
+    assert_eq!(err, "fetch called for 26C5056a");
 }
 
 #[test]
@@ -101,7 +101,7 @@ fn esp_files_paths() {
 #[test]
 fn stubs_fit_the_loader() {
     use anathema_setup::{XCP, XCP2, XCP3};
-    // tools/mkxcp.sh builds with -Os, the same 496 bytes the commpage_stub.c build gives
+    // tools/xcp/mkxcp.sh builds with -Os, the same 496 bytes the commpage_stub.c build gives
     assert_eq!(XCP.len(), 0x1f0);
     assert!((0x40..=0x3c0).contains(&XCP2.len()), "xcp2.bin is {:#x} bytes", XCP2.len());
     assert!((0x40..=0x700).contains(&XCP3.len()), "xcp3.bin is {:#x} bytes", XCP3.len());
@@ -201,22 +201,27 @@ mod review_fixes {
     #[test]
     fn tree_from_another_pin_is_unpacked_again() {
         let cache = temp("otherpin");
-        mark(&cache.join(KDK_TAHOE.build), "an older sha256");
-        mark(&cache.join(KDK_27.build), KDK_27.sha256);
+        mark(&cache.join(KDK_27.build), "an older sha256");
         let err = prepare_with(&cache, u64::MAX, &mut refusing_fetch(), &mut |_, _| {}, &mut |_| {}).err().unwrap();
-        assert_eq!(err, "fetch called for 25G342");
+        assert_eq!(err, "fetch called for 26C5056a");
     }
 
     #[test]
-    fn space_needed_starts_near_the_peak() {
-        let need = space_needed(&temp("space-fresh"));
-        assert!((3_300_000_000..=3_800_000_000).contains(&need), "{need}");
+    fn setup_only_needs_the_27_kdk() {
+        let cache = temp("space-fresh");
+        assert_eq!(kernel_files::DOWNLOAD_BYTES, KDK_27.size);
+        assert_eq!(space_needed(&cache), KDK_27.size + 1_100_000_000 + 200_000_000);
+        assert!(stamp_inputs().contains(KDK_27.sha256));
+        assert!(!stamp_inputs().contains(KDK_TAHOE.sha256));
+        mark(&cache.join(KDK_27.build), KDK_27.sha256);
+        assert_eq!(space_needed(&cache), 200_000_000);
+        let err = prepare_with(&cache, u64::MAX, &mut refusing_fetch(), &mut |_, _| {}, &mut |_| {}).err().unwrap();
+        assert!(err.contains("cannot read") && err.contains(KDK_27.build), "{err}");
     }
 
     #[test]
     fn space_needed_counts_what_is_already_cached() {
         let cache = temp("space-resume");
-        mark(&cache.join(KDK_TAHOE.build), KDK_TAHOE.sha256);
         let part = std::fs::File::create(cache.join(format!("{}.dmg.part", KDK_27.build))).unwrap();
         part.set_len(KDK_27.size / 2).unwrap();
         let need = space_needed(&cache);
