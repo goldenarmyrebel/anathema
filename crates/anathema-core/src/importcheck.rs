@@ -921,6 +921,17 @@ impl Drop for TempDir {
     }
 }
 
+fn inspected_entitlements<'a>(ok: bool, stdout: &'a [u8], stderr: &[u8]) -> Result<&'a [u8]> {
+    if !ok {
+        bail!("m27aot could not read the original entitlements: {}", String::from_utf8_lossy(stderr).trim().chars().take(200).collect::<String>());
+    }
+    let xml = stdout.trim_ascii_start();
+    if !xml.is_empty() && !xml.starts_with(b"<?xml") && !xml.starts_with(b"<plist") {
+        bail!("m27aot returned non-XML entitlement metadata");
+    }
+    Ok(xml)
+}
+
 /// `changed` signed ad hoc with the identifier and entitlements of `original`'s signature. The identity must be read
 /// from the original: once the bytes change its signature no longer validates.
 fn sign_with_m27aot(m27aot: &Path, original: &[u8], changed: Vec<u8>, fallback: &str) -> Result<Vec<u8>> {
@@ -929,20 +940,23 @@ fn sign_with_m27aot(m27aot: &Path, original: &[u8], changed: Vec<u8>, fallback: 
     let orig = tmp.0.join("orig");
     std::fs::write(&orig, original)?;
     let id = Command::new(m27aot).arg("--dump-ident").arg(&orig).output().with_context(|| format!("running {}", m27aot.display()))?;
-    let ident = if id.status.success() { String::from_utf8_lossy(&id.stdout).trim().to_string() } else { String::new() };
+    if !id.status.success() {
+        bail!("m27aot could not read the original signing identifier: {}", String::from_utf8_lossy(&id.stderr).trim().chars().take(200).collect::<String>());
+    }
+    let ident = std::str::from_utf8(&id.stdout).context("original signing identifier is not UTF-8")?.trim();
     let ents_out = Command::new(m27aot).arg("--dump-ents").arg(&orig).output().with_context(|| format!("running {}", m27aot.display()))?;
-    let ents_txt = ents_out.stdout.trim_ascii_start();
-    let ents = if ents_out.status.success() && (ents_txt.starts_with(b"<?xml") || ents_txt.starts_with(b"<plist")) {
-        let p = tmp.0.join("ents.plist");
-        std::fs::write(&p, &ents_out.stdout)?;
-        Some(p)
-    } else {
+    let ents_txt = inspected_entitlements(ents_out.status.success(), &ents_out.stdout, &ents_out.stderr)?;
+    let ents = if ents_txt.is_empty() {
         None
+    } else {
+        let p = tmp.0.join("ents.plist");
+        std::fs::write(&p, ents_txt)?;
+        Some(p)
     };
     let bin = tmp.0.join("bin");
     std::fs::write(&bin, &changed)?;
     let mut cmd = Command::new(m27aot);
-    cmd.arg("--sign").arg(&bin).arg("--ident").arg(if ident.is_empty() { fallback } else { &ident });
+    cmd.arg("--sign").arg(&bin).arg("--ident").arg(if ident.is_empty() { fallback } else { ident });
     if let Some(e) = &ents {
         cmd.arg("--entitlements").arg(e);
     }
@@ -957,6 +971,14 @@ fn sign_with_m27aot(m27aot: &Path, original: &[u8], changed: Vec<u8>, fallback: 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rejects_failed_or_unexpected_entitlement_inspection_before_signing() {
+        assert!(inspected_entitlements(false, b"", b"not arm64").is_err());
+        assert!(inspected_entitlements(true, b"unexpected output", b"").is_err());
+        assert_eq!(inspected_entitlements(true, b"", b"").unwrap(), b"");
+        assert_eq!(inspected_entitlements(true, b"  <plist><dict/></plist>", b"").unwrap(), b"<plist><dict/></plist>");
+    }
 
     struct Mock(HashMap<String, HashSet<String>>);
 
