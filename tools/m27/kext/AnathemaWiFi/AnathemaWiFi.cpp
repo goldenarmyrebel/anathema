@@ -27,6 +27,52 @@
 #include "src/wpa/wpa.h"
 #include <sys/random.h>
 
+#include <IOKit/usb/IOUSBHostInterface.h>
+#include "mediatek.h"
+
+class AnathemaMediaTekBT : public IOService {
+    OSDeclareDefaultStructors(AnathemaMediaTekBT)
+public:
+    IOService *probe(IOService *provider, SInt32 *score) override {
+        auto usb = OSDynamicCast(IOUSBHostInterface, provider);
+        if (!usb || !IOService::probe(provider, score)) return nullptr;
+        auto config = reinterpret_cast<const UInt8 *>(usb->getConfigurationDescriptor());
+        auto iface = reinterpret_cast<const UInt8 *>(usb->getInterfaceDescriptor());
+        if (!config || !iface || config[0] < 9 || config[1] != 2) return nullptr;
+        unsigned size = config[2] | (config[3] << 8);
+        uintptr_t off = uintptr_t(iface) - uintptr_t(config);
+        mt7925::HciEndpoints endpoints;
+        if (off >= config[0] && off < size && mt7925::hci(iface, size - off, endpoints))
+            IOLog("AnathemaMediaTekBT: HCI event=%02x ACL rx=%02x tx=%02x\n",
+                  endpoints.events, endpoints.rx, endpoints.tx);
+        else
+            IOLog("AnathemaMediaTekBT: unsupported HCI descriptors\n");
+        return nullptr; // Do not take ownership until firmware and HCI are ready.
+    }
+};
+OSDefineMetaClassAndStructors(AnathemaMediaTekBT, IOService)
+
+class AnathemaMediaTekPCI : public IOService {
+    OSDeclareDefaultStructors(AnathemaMediaTekPCI)
+public:
+    IOService *probe(IOService *provider, SInt32 *score) override {
+        auto pci = OSDynamicCast(IOPCIDevice, provider);
+        if (!pci || !IOService::probe(provider, score) ||
+            pci->configRead16(kIOPCIConfigVendorID) != 0x14c3 ||
+            pci->configRead16(kIOPCIConfigDeviceID) != 0x7925)
+            return nullptr;
+        mt7925::Transport t;
+        if (mt7925::transport([pci](unsigned reg) { return pci->configRead8(reg); }, t))
+            IOLog("AnathemaWiFi: MT7925 subsystem=%08x PCIe gen%u x%u MSI=%02x MSI-X=%02x\n",
+                  pci->configRead32(0x2c), t.speed, t.lanes, t.msi, t.msix);
+        else
+            IOLog("AnathemaWiFi: MT7925 invalid PCIe link or capability chain\n");
+        return nullptr; // Diagnostic only; never claim the PCI function.
+    }
+};
+OSDefineMetaClassAndStructors(AnathemaMediaTekPCI, IOService)
+
+
 extern "C" {
 int anx_sysctl_register(const char *ssid, int anybody);
 void anx_sysctl_unregister(void);
