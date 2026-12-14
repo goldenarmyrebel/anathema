@@ -81,6 +81,7 @@ private:
 
 	UInt8 cad = 0;
 	UInt8 afg = 0;
+	bool zenbookALC294 = false;
 	UInt8 firstNid = 0, numNids = 0;
 	AnaHDAPath paths[ANA_HDA_MAX_PATHS];
 	int npaths = 0;
