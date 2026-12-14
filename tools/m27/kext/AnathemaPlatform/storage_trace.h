@@ -16,6 +16,8 @@ class AnathemaStorageTrace : public IOService {
     IOTimerEventSource *timer = nullptr;
     unsigned tick = 0, seen = 0;
     uint64_t startMS = 0, previousMS = 0;
+    uint64_t lastReads = 0, lastTotal = 0, lastID = 0, lastSampleMS = 0;
+    unsigned batches = 0, lastMedia = 0, lastUAS = ~0u;
     static uint64_t nowMS() {
         uint64_t t, ns;
         clock_get_uptime(&t);
@@ -63,7 +65,7 @@ class AnathemaStorageTrace : public IOService {
         OSSafeReleaseNULL(entry);
         return usb;
     }
-    static void inspectBinding(IORegistryEntry *e, Binding &binding) {
+    void inspectBinding(IORegistryEntry *e, Binding &binding) {
         const bool device = e->metaCast("IOUSBHostDevice") != nullptr;
         const bool interface = e->metaCast("IOUSBHostInterface") != nullptr;
         const bool nub = e->metaCast("IOUSBMassStorageDriverNub") != nullptr;
@@ -81,7 +83,19 @@ class AnathemaStorageTrace : public IOService {
         }
         if (nub) ++binding.nubs;
         if (bot && !uas) ++binding.botDriver;
-        if (uas) ++binding.uasDriver;
+        if (uas) {
+            ++binding.uasDriver;
+            auto obj = e->copyProperty("UAS Debug Data");
+            auto data = OSDynamicCast(OSDictionary, obj);
+            auto count = data ? OSDynamicCast(OSNumber, data->getObject("Outstanding Commands Count")) : nullptr;
+            const unsigned active = count ? count->unsigned32BitValue() : ~0u;
+            if (active != lastUAS || !priorBinding.uasDriver) {
+                IOLog("ANST uas at_ms=%llu valid=%u outstanding=%u\n",
+                      (unsigned long long)(nowMS() - startMS), count ? 1u : 0u, count ? active : 0u);
+                lastUAS = active;
+            }
+            OSSafeReleaseNULL(obj);
+        }
     }
     static uint64_t counter(OSDictionary *dict, const char *name) {
         auto n = OSDynamicCast(OSNumber, dict->getObject(name));
@@ -97,7 +111,7 @@ class AnathemaStorageTrace : public IOService {
             IOLog("ANST done\n");
     }
     void sample() {
-        unsigned usbDisk = 0, counters = 0, allDisk = 0, apfs = 0;
+        unsigned usbDisk = 0, counters = 0, allDisk = 0, apfs = 0, media = 0;
         Binding binding;
         uint64_t ops = 0, bytes = 0, errors = 0, retries = 0;
         auto it = IORegistryIterator::iterateOver(gIOServicePlane, kIORegistryIterateRecursively);
@@ -107,6 +121,10 @@ class AnathemaStorageTrace : public IOService {
                 if (!e) break;
                 inspectBinding(e, binding);
                 if (e->metaCast("AppleAPFSVolume")) ++apfs;
+                if (e->metaCast("IOMedia")) {
+                    bool selected;
+                    if (usbOrigin(e, &selected) && selected) ++media;
+                }
                 if (!e->metaCast("IOBlockStorageDriver")) continue;
                 ++allDisk;
                 bool target;
@@ -116,8 +134,29 @@ class AnathemaStorageTrace : public IOService {
                 if (auto stats = OSDynamicCast(OSDictionary, object)) {
                     ++counters;
                     const auto reads = counter(stats, kIOBlockStorageDriverStatisticsReadsKey);
+                    const auto total = counter(stats, kIOBlockStorageDriverStatisticsTotalReadTimeKey);
+                    const auto id = e->getRegistryEntryID();
+                    const auto sampled = nowMS() - startMS;
+                    // Keep batch deltas on the first target only. Other target
+                    // disks still contribute to the aggregate counters below.
+                    if (!lastID) lastID = id;
+                    if (id == lastID && (reads < lastReads || total < lastTotal)) {
+                        lastReads = lastTotal = lastSampleMS = 0;
+                    }
+                    // Aggregate service time only. A single completed operation
+                    // gives its own duration, never a USB submission timestamp.
+                    if (id == lastID && reads > lastReads && batches < 32 && !(seen & 8)) {
+                        IOLog("ANST batch from_ms=%llu to_ms=%llu n=%llu service_ns=%llu\n",
+                              (unsigned long long)lastSampleMS, (unsigned long long)sampled,
+                              (unsigned long long)(reads - lastReads), (unsigned long long)(total - lastTotal));
+                        ++batches;
+                    }
+                    if (id == lastID) {
+                        lastReads = reads;
+                        lastTotal = total;
+                        lastSampleMS = sampled;
+                    }
                     if (reads && !(seen & 2)) {
-                        const auto total = counter(stats, kIOBlockStorageDriverStatisticsTotalReadTimeKey);
                         IOLog("ANST first-batch reads=%llu total_ns=%llu at_ms=%llu\n",
                               (unsigned long long)reads, (unsigned long long)total,
                               (unsigned long long)(nowMS() - startMS));
@@ -134,6 +173,10 @@ class AnathemaStorageTrace : public IOService {
         auto resources = IOService::getResourceService();
         auto root = resources ? resources->copyProperty("boot-uuid-media") : nullptr;
         const auto ms = nowMS() - startMS;
+        if (media != lastMedia) {
+            IOLog("ANST target-media at_ms=%llu count=%u\n", (unsigned long long)ms, media);
+            lastMedia = media;
+        }
         const unsigned flags = (usbDisk ? 1 : 0) | (ops ? 2 : 0) | (apfs ? 4 : 0) | (root ? 8 : 0);
         if (flags & ~seen) {
             IOLog("ANST first mask=%u from_ms=%llu to_ms=%llu disk=%u reads=%llu apfs=%u root=%u\n",
