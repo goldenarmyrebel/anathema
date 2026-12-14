@@ -5,20 +5,21 @@ using namespace mt7925;
 
 struct Fake {
     unsigned begun = 0, chunks = 0, bytes = 0, fail = 0;
-    bool patched = false, started = false;
+    unsigned failBegin = 0;
+    bool patched = false, started = false, failFinish = false, failStart = false;
     bool begin(bool patch, unsigned, unsigned, unsigned mode) {
         assert(patch != patched && mode == 0x80000009);
-        ++begun;
-        return true;
+        return ++begun != failBegin;
     }
     bool scatter(const unsigned char *, unsigned n) {
         assert(n && n <= 4096);
         bytes += n;
         return ++chunks != fail;
     }
-    bool finishPatch() { patched = true; return true; }
+    bool finishPatch() { if (failFinish) return false; patched = true; return true; }
     bool start(unsigned entry, bool overrideAddress) {
         assert(entry == 0x9000 && overrideAddress && patched);
+        if (failStart) return false;
         started = true;
         return true;
     }
@@ -37,9 +38,40 @@ int main() {
         fail.fail = i;
         assert(!download(patch, ram, fail) && !fail.started && fail.chunks == i);
     }
+    for (unsigned i = 1; i <= 3; ++i) {
+        Fake fail;
+        fail.fail = i;
+        const auto result = downloadDetailed(patch, ram, fail);
+        assert(result.step == DownloadStep::Scatter && result.patch == (i < 3));
+        assert(result.region == 0 && result.offset == (i == 2 ? 4096u : 0u));
+        assert(!fail.started && fail.chunks == i);
+    }
+    for (unsigned stage = 1; stage <= 2; ++stage) {
+        Fake fail;
+        fail.failBegin = stage;
+        const auto result = downloadDetailed(patch, ram, fail);
+        assert(result.step == DownloadStep::Begin && result.patch == (stage == 1));
+        assert(result.region == 0 && result.offset == 0 && !fail.started);
+        assert(fail.chunks == (stage == 1 ? 0u : 2u));
+    }
+    Fake finish;
+    finish.failFinish = true;
+    const auto failedFinish = downloadDetailed(patch, ram, finish);
+    assert(failedFinish.step == DownloadStep::FinishPatch && failedFinish.patch);
+    assert(finish.begun == 1 && finish.chunks == 2 && !finish.started);
+    Fake start;
+    start.failStart = true;
+    const auto failedStart = downloadDetailed(patch, ram, start);
+    assert(failedStart.step == DownloadStep::Start && !failedStart.patch && !start.started);
+    assert(start.begun == 2 && start.chunks == 3);
     Fake invalid;
     r[1].length++;
     assert(!download(patch, ram, invalid) && !invalid.begun);
+    const auto badRam = downloadDetailed(patch, ram, invalid);
+    assert(badRam.step == DownloadStep::Validate && !badRam.patch && !invalid.begun);
+    p[0].target = 0;
+    const auto badPatch = downloadDetailed(patch, ram, invalid);
+    assert(badPatch.step == DownloadStep::Validate && badPatch.patch && !invalid.begun);
     HciStartup h;
     unsigned char cmd[3];
     const unsigned char v[] = {14,12,1,1,16,0,12,0x34,0x12,12,0x46,0,1,0};

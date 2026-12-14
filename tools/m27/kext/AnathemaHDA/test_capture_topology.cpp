@@ -37,13 +37,19 @@ int main() {
     assert(anaOutputConnection(true, 0x14, 6));
     Fixture f;
     unsigned matches = 0;
-    auto record = [&](unsigned adc, unsigned pin, unsigned cfg, unsigned pc, bool digital) {
+    auto record = [&](unsigned adc, unsigned pin, unsigned cfg, unsigned pc, bool digital,
+                      const AnaHDACaptureEdge *path, unsigned len) {
         assert(cfg == 0x90a00000 && pc == 0x20);
-        if (adc == 2) { assert(pin == 5 && !digital && !(matches & 1)); matches |= 1; }
-        else { assert(adc == 9 && pin == 6 && digital && !(matches & 2)); matches |= 2; }
+        if (adc == 2) {
+            assert(len == 2);
+            assert(path[0].consumer == 3 && path[0].source == 5 && path[0].index == 1);
+            assert(path[1].consumer == 2 && path[1].source == 3 && path[1].index == 0);
+            assert(pin == 5 && !digital && !(matches & 1)); matches |= 1; }
+        else { assert(len == 1 && path[0].consumer == 9 && path[0].source == 6 && path[0].index == 0); assert(adc == 9 && pin == 6 && digital && !(matches & 2)); matches |= 2; }
     };
     anaHDACaptureRoutes(2, 8, f, record);
     assert(matches == 3);
     anaHDACaptureRoutes(255, 2, f, [](auto...) { assert(false); });
+    anaHDACaptureRoutes(2, ~0u, f, [](auto...) { assert(false); });
     anaHDACaptureRoutes(2, 0, f, [](auto...) { assert(false); });
 }

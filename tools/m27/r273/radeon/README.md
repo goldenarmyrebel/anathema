@@ -1,0 +1,24 @@
+# Zenbook Radeon 880M acceptance probe
+
+No installer and no kernel or graphics configuration changes. The probe enumerates Metal devices,
+walks each registry object to a PCI parent, and runs only on a unique 1002:150e / 1043:1df3 match.
+The shader overwrites 256 sentinel words. Completion, exact output, and valid Metal GPU times are
+all needed to pass. A missing device, ambiguous device, or missing timing does not count as success.
+This does not validate WindowServer, the internal panel, brightness, video decoding or suspend.
+
+Compile on a machine with an Apple macOS SDK, then run on the test system after native boot:
+```sh
+xcrun --sdk macosx clang -arch x86_64 -mmacosx-version-min=12.0 -fobjc-arc -fblocks \
+  -Wall -Wextra -Werror -framework Foundation -framework Metal -framework IOKit \
+  radeon880m_metal_probe.m -o radeon880m_metal_probe
+./radeon880m_metal_probe
+```
+
+Portable fixture:
+```sh
+clang -std=c17 -Wall -Wextra -Werror -fsanitize=address,undefined \
+  test_radeon880m_probe_core.c -o /tmp/test_radeon880m_probe_core
+/tmp/test_radeon880m_probe_core
+```
+
+Fixture success alone says nothing about GPU support. This source contains no third-party driver code.

@@ -256,9 +256,15 @@ bool AnathemaHDADevice::probeCodec(UInt8 address)
 		} reader{this};
 		LOG("Zenbook capture inventory: %u input streams", (unsigned)((gcap >> 8) & 0xF));
 		anaHDACaptureRoutes(firstNid, numNids, reader,
-			[](unsigned adc, unsigned pin, unsigned cfg, unsigned caps, bool digital) {
+			[](unsigned adc, unsigned pin, unsigned cfg, unsigned caps, bool digital,
+			   const AnaHDACaptureEdge *path, unsigned count) {
 				LOG("capture candidate adc %02x <- pin %02x default %08x caps %08x digital %u",
 				    adc, pin, cfg, caps, (unsigned)digital);
+				for (unsigned i = count; i > 0; --i) {
+					const auto &edge = path[i - 1];
+					LOG("capture route adc %02x pin %02x: %02x <- %02x (index %u)", adc, pin,
+					    (unsigned)edge.consumer, (unsigned)edge.source, (unsigned)edge.index);
+				}
 			});
 	}
 
