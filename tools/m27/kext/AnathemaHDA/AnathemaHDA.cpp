@@ -1,4 +1,6 @@
 #include "AnathemaHDA.h"
+#include "capture_topology.h"
+#include "zenbook_output.h"
 #include <IOKit/IOLib.h>
 #include <IOKit/audio/IOAudioBlitterLibDispatch.h>
 #include <kern/clock.h>
@@ -202,6 +204,8 @@ bool AnathemaHDADevice::walk(AnaHDAPath *p, UInt8 nid, int depth)
 	UInt8 list[32];
 	int n = connections(nid, list, 32);
 	for (int i = 0; i < n; i++) {
+		if (!anaOutputConnection(zenbookALC294, nid, list[i]))
+			continue;
 		p->sel[depth] = (UInt8)i;
 		if (walk(p, list[i], depth + 1))
 			return true;
@@ -240,6 +244,23 @@ bool AnathemaHDADevice::probeCodec(UInt8 address)
 	sub = param(afg, 0x04);
 	firstNid = (sub >> 16) & 0xFF;
 	numNids = sub & 0xFF;
+
+	// Diagnose the verified Zenbook codec without modifying its capture path.
+	zenbookALC294 = anaZenbookCodec(vendor, pci->configRead32(0x2c));
+	if (zenbookALC294) {
+		struct Reader {
+			AnathemaHDADevice *dev;
+			UInt32 param(UInt8 nid, UInt8 id) { return dev->param(nid, id); }
+			UInt32 verb12(UInt8 nid, UInt16 verb, UInt8 arg) { return dev->verb12(nid, verb, arg); }
+			int connections(UInt8 nid, unsigned char *list, int n) { return dev->connections(nid, list, n); }
+		} reader{this};
+		LOG("Zenbook capture inventory: %u input streams", (unsigned)((gcap >> 8) & 0xF));
+		anaHDACaptureRoutes(firstNid, numNids, reader,
+			[](unsigned adc, unsigned pin, unsigned cfg, unsigned caps, bool digital) {
+				LOG("capture candidate adc %02x <- pin %02x default %08x caps %08x digital %u",
+				    adc, pin, cfg, caps, (unsigned)digital);
+			});
+	}
 
 	npaths = 0;
 	// speaker, line out, headphone, so the volume node comes from the main output

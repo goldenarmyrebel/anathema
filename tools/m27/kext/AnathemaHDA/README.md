@@ -16,3 +16,11 @@ sleep/wake, and HDMI/DisplayPort audio (needs a graphics driver to power the dis
 QEMU test: `../../r273/hda/` holds a probe that `vm.sh inst` installs into a target, then boot with
 `M27_QEMU_EXTRA="-audiodev wav,id=a0,path=$PWD/out.wav -device intel-hda -device hda-duplex,audiodev=a0"`
 and listen to `out.wav`.
+
+For the ASUS Zenbook UM5606WA (ALC294, subsystem 1043:1df3), the output path search restricts pin 0x15
+to DACs 0x02 and 0x03 while preserving selector indices. The hardware reference is the
+[UM5606WA entry in the Linux Realtek driver](https://github.com/torvalds/linux/blob/master/sound/hda/codecs/realtek/alc269.c).
+Physical bass and stereo playback still need verification. The driver additionally logs candidate capture
+paths discovered from each ADC. It reads codec topology only; it does not enable a capture stream or set pin bias.
+An absent candidate is not proof of an absent physical microphone (e.g. a separate audio coprocessor is not
+part of this graph). To run the portable fixture, compile and run test_capture_topology.cpp with a C++17 compiler.
