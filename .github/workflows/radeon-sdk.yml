@@ -1,0 +1,41 @@
+name: Radeon 880M SDK compile check
+on:
+  push:
+    branches: [ci-zenbook-radeon-sdk-20261213]
+permissions:
+  contents: read
+jobs:
+  build-probe:
+    runs-on: macos-26-intel
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Check portable acceptance logic
+        shell: bash
+        run: |
+          set -euo pipefail
+          xcrun clang -std=c17 -Wall -Wextra -Werror -fsanitize=address,undefined \
+            test_radeon880m_probe_core.c -o "$RUNNER_TEMP/radeon-probe-fixture"
+          "$RUNNER_TEMP/radeon-probe-fixture"
+      - name: Build the Intel macOS probe against the Apple SDK
+        shell: bash
+        run: |
+          set -euo pipefail
+          xcodebuild -version
+          xcrun --sdk macosx --show-sdk-version
+          mkdir -p ci-output
+          xcrun --sdk macosx clang -arch x86_64 -mmacosx-version-min=12.0 \
+            -fobjc-arc -fblocks -Wall -Wextra -Werror \
+            -framework Foundation -framework Metal -framework IOKit \
+            radeon880m_metal_probe.m -o ci-output/radeon880m_metal_probe
+          lipo -verify_arch x86_64 ci-output/radeon880m_metal_probe
+          file ci-output/radeon880m_metal_probe
+          (cd ci-output && shasum -a 256 radeon880m_metal_probe > SHA256SUMS)
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: radeon880m-x86_64-probe
+          path: ci-output/
+          if-no-files-found: error
+          retention-days: 7
