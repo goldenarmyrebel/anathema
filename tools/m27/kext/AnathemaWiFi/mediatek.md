@@ -17,3 +17,11 @@ Before enabling traffic, verify the PCI capability log and USB endpoints on
 hardware. Wi-Fi still needs firmware ownership, DMA rings, MCU download and
 network integration. Bluetooth still needs controller firmware setup, HCI
 transport and a pairing and reconnect test.
+
+The portable startup code is not yet connected to the kext. Build
+`test_startup.cpp` with C++17 to exercise firmware transfer sequencing,
+partial-transfer failures, HCI version and buffer-size replies, and malformed
+events. `mt7925_download.h` expects verified inputs from the preflight step.
+The caller owns the patch semaphore and must handle cleanup on any error.
+`mt7925_hci.h` expects complete USB events, a timeout and disconnect handling
+from a transport. Its Ready state only confirms the two HCI queries.
