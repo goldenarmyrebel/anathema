@@ -121,6 +121,7 @@ static_assert(sizeof(IOPCIHostBridge) == 0xb8, "IOPCIHostBridge size");
 class AnathemaCPUInterruptController : public IOCPUInterruptController {
     OSDeclareDefaultStructors(AnathemaCPUInterruptController);
 public:
+    IOReturn initCPUInterruptController(int sources) APPLE_KEXT_OVERRIDE;
     IOInterruptController **table;     // the platform's dispatch table, by IDT vector
     virtual IOReturn handleInterrupt(void *refCon, IOService *nub, int source) APPLE_KEXT_OVERRIDE;
 };
