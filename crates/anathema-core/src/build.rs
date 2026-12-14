@@ -163,7 +163,8 @@ pub fn run(a: &Args) -> Result<()> {
 
     let tree = ctx.out.join("tree");
     let manifest = ctx.out.join("manifest.jsonl");
-    steps.run("root", "Assembling and patching the system", &account_stamp, || {
+    let root_params = format!("{} {}", account_stamp, payload::cache_patch_stamp());
+    steps.run("root", "Assembling and patching the system", &root_params, || {
         let _ = std::fs::remove_dir_all(&tree);
         let base = ctx.out.join("base.jsonl");
         root::assemble(&inputs, &aot_dir, &tree, &base)?;

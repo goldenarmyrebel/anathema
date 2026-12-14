@@ -29,7 +29,7 @@ macro_rules! patch {
 }
 
 /// 27.3 26C5056a, from gen_cache.py (INSTALLER_INVENTORY.md section 3 / tools/m27/cache273.md).
-const PATCHES: [Patch; 12] = [
+const PATCHES: [Patch; 13] = [
     patch!("", 127250272, [0x80, 0x3d, 0x16], [0x31, 0xc0, 0xc3], "fix40 CoreDisplay UseIOPresentment() -> false"),
     patch!("", 127477335, [0x74, 0x0a], [0x90, 0x90], "fix42 MetalDevice assert"),
     patch!("", 96363027, [0xe8, 0xc0, 0x30, 0xfa, 0xff], [0x0f, 0x1f, 0x44, 0x00, 0x00], "fix43 SkyLight display-state header decode"),
@@ -42,6 +42,7 @@ const PATCHES: [Patch; 12] = [
     patch!("", 239446580, [0x55], [0xc3], "fix273o TCCAccessLaunchDisclosurePromptIfNeeded -> ret"),
     patch!("", 133792766, [0x75, 0x10], [0xeb, 0x10], "fix273y libxpc _xpc_objc_main sandbox_check trap skipped"),
     patch!("", 99416983, [0x74, 0x2e], [0xeb, 0x2e], "fix273cs SkyLight XSecureCursorPositionTakeAssertion refused"),
+    patch!("", 144165337, [0x9b, 0x04, 0x00, 0x00, 0x00], [0x1b, 0x48, 0xab, 0xbb, 0xfa], "unwind273 libdispatch CIE personality -> ___objc_personality_v0"),
 ];
 
 fn caches() -> Vec<String> {
@@ -50,6 +51,18 @@ fn caches() -> Vec<String> {
     v.push(DRIVERKIT.to_string());
     v.push(format!("{DRIVERKIT}.symbols"));
     v
+}
+
+/// Invalidate an existing root/APFS build whenever the cache patch recipe changes.
+pub fn cache_patch_stamp() -> String {
+    let mut hash = Sha256::new();
+    for p in &PATCHES {
+        hash.update(p.file.as_bytes());
+        hash.update(p.at.to_le_bytes());
+        hash.update(p.old);
+        hash.update(p.new);
+    }
+    format!("{:x}", hash.finalize())
 }
 
 /// Copies the cache, applies the patches that belong to it and re-signs it.
