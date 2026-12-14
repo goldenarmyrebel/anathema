@@ -20,6 +20,21 @@
 	<string>0.1.0</string>
 	<key>IOKitPersonalities</key>
 	<dict>
+		<key>AnathemaMediaTekBT</key>
+		<dict>
+			<key>CFBundleIdentifier</key>
+			<string>net.summyt.anathema.wifi</string>
+			<key>IOClass</key>
+			<string>AnathemaMediaTekBT</string>
+			<key>IOProviderClass</key>
+			<string>IOUSBHostInterface</string>
+			<key>idVendor</key>
+			<integer>5075</integer>
+			<key>idProduct</key>
+			<integer>13832</integer>
+			<key>bInterfaceNumber</key>
+			<integer>0</integer>
+		</dict>
 		<key>AnathemaWiFi</key>
 		<dict>
 			<key>CFBundleIdentifier</key>
@@ -36,6 +51,8 @@
 	</dict>
 	<key>OSBundleLibraries</key>
 	<dict>
+		<key>com.apple.iokit.IOUSBHostFamily</key>
+		<string>1.0.0</string>
 		<key>com.apple.iokit.IOPCIFamily</key>
 		<string>2.0</string>
 		<key>com.apple.kpi.iokit</key>

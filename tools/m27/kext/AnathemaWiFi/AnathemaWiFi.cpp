@@ -4,6 +4,30 @@
 #include <IOKit/IOLib.h>
 #include <IOKit/IOService.h>
 #include <IOKit/pci/IOPCIDevice.h>
+#include <IOKit/usb/IOUSBHostInterface.h>
+#include "mediatek.h"
+
+class AnathemaMediaTekBT : public IOService {
+    OSDeclareDefaultStructors(AnathemaMediaTekBT)
+public:
+    IOService *probe(IOService *provider, SInt32 *score) override {
+        auto usb = OSDynamicCast(IOUSBHostInterface, provider);
+        if (!usb || !IOService::probe(provider, score)) return nullptr;
+        auto config = reinterpret_cast<const UInt8 *>(usb->getConfigurationDescriptor());
+        auto iface = reinterpret_cast<const UInt8 *>(usb->getInterfaceDescriptor());
+        if (!config || !iface || config[0] < 9 || config[1] != 2) return nullptr;
+        unsigned size = config[2] | (config[3] << 8);
+        uintptr_t off = uintptr_t(iface) - uintptr_t(config);
+        mt7925::HciEndpoints endpoints;
+        if (off >= config[0] && off < size && mt7925::hci(iface, size - off, endpoints))
+            IOLog("AnathemaMediaTekBT: HCI event=%02x ACL rx=%02x tx=%02x\n",
+                  endpoints.events, endpoints.rx, endpoints.tx);
+        else
+            IOLog("AnathemaMediaTekBT: unsupported HCI descriptors\n");
+        return nullptr; // Do not take ownership until firmware and HCI are ready.
+    }
+};
+OSDefineMetaClassAndStructors(AnathemaMediaTekBT, IOService)
 
 #define CSR_HW_REV   0x028
 #define CSR_HW_RF_ID 0x09c
@@ -44,7 +68,12 @@ bool AnathemaWiFi::start(IOService *provider)
 	uint16_t dev = pci->configRead16(kIOPCIConfigDeviceID);
 	const uint16_t vendor = pci->configRead16(kIOPCIConfigVendorID);
 	if (vendor == 0x14c3 && dev == 0x7925) {
-		IOLog("AnathemaWiFi: MT7925 requires mediatek/mt7925/{WIFI_MT7925_PATCH_MCU_1_1_hdr.bin,WIFI_RAM_CODE_MT7925_1_1.bin}\n");
+		mt7925::Transport t;
+		if (mt7925::transport([pci](unsigned reg) { return pci->configRead8(reg); }, t))
+			IOLog("AnathemaWiFi: MT7925 subsystem=%08x PCIe gen%u x%u MSI=%02x MSI-X=%02x\n",
+			      pci->configRead32(0x2c), t.speed, t.lanes, t.msi, t.msix);
+		else
+			IOLog("AnathemaWiFi: MT7925 invalid PCIe link or capability chain\n");
 		return false; // Leave unclaimed. Intel CSR offsets do not apply.
 	}
 	// WIFI_MOCK also matches QEMU's pci-testdev.

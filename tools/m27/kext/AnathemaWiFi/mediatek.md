@@ -1,0 +1,19 @@
+# Zenbook MT7925 bring-up
+
+The PCI function 14c3:7925 exposes Wi-Fi. The USB function 13d3:3608 exposes
+Bluetooth on interface zero. They require independent transport drivers.
+
+The Wi-Fi probe walks the PCI capability list for PCIe link width, speed and
+interrupt capability offsets. It leaves bus mastering and device registers alone.
+The Bluetooth probe checks the active HCI interface and identifies interrupt IN
+and both ACL bulk endpoints. It leaves the interface available to other drivers.
+Neither probe provides a network interface or pairing service.
+
+Compile and run `test_mediatek.cpp` with C++17. From the repository root, run
+`python3 tools/m27/drivers/wifi/mt7925_preflight.py DIR` to validate the pinned
+patch and RAM pair locally. The firmware stays outside the repository.
+
+Before enabling traffic, verify the PCI capability log and USB endpoints on
+hardware. Wi-Fi still needs firmware ownership, DMA rings, MCU download and
+network integration. Bluetooth still needs controller firmware setup, HCI
+transport and a pairing and reconnect test.
