@@ -144,7 +144,7 @@ fn run() -> Result<bool> {
     } else if cli.skip_kdk {
         println!("[2/4] Skipping KDK download & ESP image (--skip-kdk)");
     } else if let Some(efi) = efi_path.as_deref() {
-        println!("[2/4] Preparing KDKs, linking xkc.bin, and building {}...", esp_img.display());
+        println!("[2/4] Preparing the KDK, linking xkc.bin, and building {}...", esp_img.display());
         let step = prepare_esp_image(&repo_root, efi, &cache_dir, &esp_img)?;
         println!("      {} ({:.1}s)", step.status.as_str(), step.duration.as_secs_f64());
         if step.status == StepStatus::Passed && esp_img.is_file() {
@@ -154,7 +154,7 @@ fn run() -> Result<bool> {
     } else {
         println!("[2/4] Skipping KDK & ESP image (anathema-xboot.efi unavailable)");
         steps.push(StepResult {
-            name: "prepare KDKs & build ESP image".to_string(),
+            name: "prepare KDK & build ESP image".to_string(),
             command: "cargo run --release -p anathema-setup --bin anathema-esp".to_string(),
             status: StepStatus::Skipped,
             duration: Default::default(),
@@ -209,7 +209,7 @@ fn run() -> Result<bool> {
                             .map(|r| format!(", exit={r}"))
                             .unwrap_or_default();
                         println!(
-                            "      [{}] {:.1}s: xboot={}, kext_block={}, jumped={}, waiting_root={}, userspace={}, panic={}{}",
+                            "      [{}] {:.1}s: xboot={}, kext_block={}, jumped={}, waiting_root={}, userspace={}, early_boot_complete={}, init_exited={}, panic={}{}",
                             o.tag,
                             b.duration.as_secs_f64(),
                             b.milestones.xboot_started,
@@ -217,6 +217,8 @@ fn run() -> Result<bool> {
                             b.milestones.kernel_jumped,
                             b.milestones.waiting_for_root,
                             b.milestones.userspace_reached,
+                            b.milestones.launchd_early_boot_complete,
+                            b.milestones.init_exited,
                             b.milestones.kernel_panic,
                             extra
                         );

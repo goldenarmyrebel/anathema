@@ -9,7 +9,6 @@ set -euo pipefail
 . "$(dirname "$0")/config.sh"
 
 S=$WORK/stick
-KDK273=$KDK_DIR/k_26C5056a/kdk_files/System/Library
 ASSETS=$REPO/crates/anathema-setup/assets
 IMG_BYTES=209715200
 
@@ -28,9 +27,7 @@ known() { case $1 in
 esac; }
 
 # ---- preflight
-for d in "$KDK273/Kernels/kernel" "$KDK273/Extensions"; do
-  [ -e "$d" ] || die "missing $d: download KDK 26C5056a into $KDK_DIR (k_26C5056a/kdk_files); the repo's crates/anathema-media can fetch the pinned ones"
-done
+require_target_kdk
 [ -f "$WORK/target_uuid" ] || die "missing $WORK/target_uuid (the target volume's boot UUID, written by an earlier pipeline step)"
 BOOT_UUID=$(head -n1 "$WORK/target_uuid" | tr -d '[:space:]')
 [ -n "$BOOT_UUID" ] || die "$WORK/target_uuid is empty"
@@ -179,7 +176,7 @@ O=$S/ext_ovr
 python3 "$REPO/tools/kcbuild.py" --kernel "$KDK273/Kernels/kernel" \
   --ext "$S/ext_ana" --ext "$KDK273/Extensions" \
   --drop-lib com.apple.driver.AppleEFINVRAM --drop-lib com.apple.driver.AppleBusPowerController \
-  --override com.apple.filesystems.lifs="$O/lifs.kext" --override com.apple.iokit.CoreAnalyticsFamily="$O/CoreAnalyticsFamily.kext" \
+  --override com.apple.iokit.CoreAnalyticsFamily="$O/CoreAnalyticsFamily.kext" \
   --override com.apple.iokit.IOHIDFamily="$O/IOHIDFamily.kext" --override com.apple.iokit.IOGraphicsFamily="$O/IOGraphicsFamily.kext" \
   --override com.apple.iokit.IOAcceleratorFamily2="$O/IOAcceleratorFamily2.kext" --override com.apple.AppleGPUWrangler="$O/AppleGPUWrangler.kext" \
   --override com.apple.AppleGraphicsDeviceControl="$O/AppleGraphicsDeviceControl.kext" --override com.apple.driver.AppleAHCIPort="$O/AppleAHCIPort.kext" $NET_OVR \

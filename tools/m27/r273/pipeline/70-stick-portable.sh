@@ -17,7 +17,6 @@ export PATH=$PATH:/usr/sbin:/sbin
 export MTOOLS_SKIP_CHECK=1
 
 S=$WORK/stick
-KDK273=$KDK_DIR/k_26C5056a/kdk_files/System/Library
 ASSETS=$REPO/crates/anathema-setup/assets
 IMG_BYTES=209715200
 PLACEHOLDER_UUID=00000000-0000-0000-0000-000000000000
@@ -85,9 +84,7 @@ esac; }
 # ---- preflight
 need python3 mkfs.vfat mmd mcopy mdir
 command -v md5sum >/dev/null || command -v md5 >/dev/null || die "missing tool: md5sum"
-for d in "$KDK273/Kernels/kernel" "$KDK273/Extensions"; do
-  [ -e "$d" ] || die "missing $d: put KDK 26C5056a under $KDK_DIR (k_26C5056a/kdk_files)"
-done
+require_target_kdk
 if [ -f "$WORK/target_uuid" ]; then
   BOOT_UUID=$(head -n1 "$WORK/target_uuid" | tr -d '[:space:]')
   [[ $BOOT_UUID =~ $UUID_RE ]] || die "$WORK/target_uuid does not hold a uuid: '$BOOT_UUID'"
@@ -159,7 +156,7 @@ log "kcbuild (a few minutes)"
 O=$S/ext_ovr
 python3 "$REPO/tools/kcbuild.py" --kernel "$KDK273/Kernels/kernel" \
   --ext "$S/ext_ana" --ext "$KDK273/Extensions" \
-  --override com.apple.filesystems.lifs="$O/lifs.kext" --override com.apple.iokit.CoreAnalyticsFamily="$O/CoreAnalyticsFamily.kext" \
+  --override com.apple.iokit.CoreAnalyticsFamily="$O/CoreAnalyticsFamily.kext" \
   --override com.apple.iokit.IOHIDFamily="$O/IOHIDFamily.kext" --override com.apple.iokit.IOGraphicsFamily="$O/IOGraphicsFamily.kext" \
   --override com.apple.iokit.IOAcceleratorFamily2="$O/IOAcceleratorFamily2.kext" --override com.apple.AppleGPUWrangler="$O/AppleGPUWrangler.kext" \
   --override com.apple.AppleGraphicsDeviceControl="$O/AppleGraphicsDeviceControl.kext" --override com.apple.driver.AppleAHCIPort="$O/AppleAHCIPort.kext" \
