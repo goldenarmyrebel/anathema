@@ -30,7 +30,7 @@ jobs:
             -fobjc-arc -fblocks -Wall -Wextra -Werror \
             -framework Foundation -framework Metal -framework IOKit \
             radeon880m_metal_probe.m -o ci-output/radeon880m_metal_probe
-          lipo -verify_arch x86_64 ci-output/radeon880m_metal_probe
+          test "$(xcrun lipo -archs ci-output/radeon880m_metal_probe)" = x86_64
           file ci-output/radeon880m_metal_probe
           (cd ci-output && shasum -a 256 radeon880m_metal_probe > SHA256SUMS)
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
