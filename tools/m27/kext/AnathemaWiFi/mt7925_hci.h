@@ -26,10 +26,20 @@ public:
     // One reassembled event. Unrelated asynchronous events go to the
     // transport's normal event handler. A malformed matching response fails.
     bool event(const unsigned char *p, unsigned size) {
-        if (!p || !waiting || size < 2 || (p[0] != 14 && p[0] != 15)) return false;
+        if (!p || phase == Ready || phase == Failed || size < 2 || (p[0] != 14 && p[0] != 15))
+            return false;
         bool status = p[0] == 15;
         unsigned head = status ? 6 : 5;
-        if (size < head || word(p + head - 2) != (phase == Version ? 0x1001 : 0x1005))
+        if (size < head) return false;
+        unsigned opcode = word(p + head - 2);
+        // Opcode zero returns command credits independently of a pending command.
+        // It must not advance the phase or retire the outstanding deadline.
+        if (opcode == 0) {
+            if (size != head || p[1] + 2u != size) return false;
+            credits = p[status ? 3 : 2];
+            return true;
+        }
+        if (!waiting || opcode != (phase == Version ? 0x1001 : 0x1005))
             return false;
         if (p[1] + 2u != size || (status && size != 6)) {
             cancel();
