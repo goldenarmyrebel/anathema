@@ -35,6 +35,12 @@ static void wr(void *c, uint32_t r, uint32_t v) {
 static void dl(void *, uint32_t) {}
 
 int main() {
+    assert(zenbook_poll_pad(1, "I2CC", "ETPD", 0x15, 1));
+    assert(!zenbook_poll_pad(0, "I2CC", "ETPD", 0x15, 1));
+    assert(!zenbook_poll_pad(1, "I2CA", "TPL0", 0x10, 1));
+    assert(!zenbook_poll_pad(1, "I2CC", "ETPD", 0x15, 2));
+    assert(!zenbook_poll_pad(1, "I2CC", "ETPD", 0x10, 1));
+    assert(!zenbook_poll_pad(1, nullptr, "ETPD", 0x15, 1));
     HIDDispatchTrace touchpad, touchscreen;
     using Trace = HIDDispatchTrace;
     assert(touchscreen.record(false, false) == 0);

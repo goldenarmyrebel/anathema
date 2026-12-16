@@ -208,3 +208,10 @@ struct HIDDispatchTrace {
         return fresh;
     }
 };
+
+// UM5606WA ETPD on I2CC, GPIO 8. Leave the separate I2CA.TPL0
+// touchscreen and other HID devices on their usual interrupt paths.
+inline bool zenbook_poll_pad(unsigned flag, const char *bus, const char *child, unsigned address, unsigned reg) {
+    return flag == 1 && bus && child && address == 0x15 && reg == 1 &&
+           !__builtin_strcmp(bus, "I2CC") && !__builtin_strcmp(child, "ETPD");
+}

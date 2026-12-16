@@ -276,9 +276,16 @@ class AnathemaI2CHID : public IOService {
         child->retain();
         h->node = child;
         IOService *nub = OSDynamicCast(IOService, child);
-        if (nub && nub->getProperty(gIOInterruptSpecifiersKey))
-            h->interrupt = IOInterruptEventSource::interruptEventSource(this, raised, nub, 0);
-        if (!h->interrupt) h->interrupt = gpioInterrupt(h, child);
+        unsigned force = 0;
+        if (PE_parse_boot_argn("anpadpoll", &force, sizeof(force)) &&
+            zenbook_poll_pad(force, node->getName(plane), child->getName(plane), address, reg)) {
+            IOLog("AnathemaI2CHID: I2CC.ETPD polling override, GPIO bypassed\n");
+            h->interrupt = nullptr;
+        } else {
+            if (nub && nub->getProperty(gIOInterruptSpecifiersKey))
+                h->interrupt = IOInterruptEventSource::interruptEventSource(this, raised, nub, 0);
+            if (!h->interrupt) h->interrupt = gpioInterrupt(h, child);
+        }
         if (h->interrupt && loop->addEventSource(h->interrupt) != kIOReturnSuccess) OSSafeReleaseNULL(h->interrupt);
         if (h->interrupt) h->interrupt->enable(); else polled = true;
         IOLog("AnathemaI2CHID: %04x:%04x at 0x%x, %s\n", h->hid.vendor, h->hid.product, address,
