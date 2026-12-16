@@ -20,7 +20,7 @@ static inline size_t test_copy(char *dst, const char *src, size_t n) {
 #define strlcpy test_copy
 EOF
 fi
-cc -w -D_GNU_SOURCE -I"$T" -I"$H/../azalia" -o "$T/t" "$H/codec_dump.c" "$H/../azalia/azalia_codec.c" "$H/../azalia/azalia_widget.c"
+${CC:-cc} -w -D_GNU_SOURCE -I"$T" -I"$H/../azalia" -o "$T/t" "$H/codec_dump.c" "$H/../azalia/azalia_codec.c" "$H/../azalia/azalia_widget.c"
 "$T/t" "${1:-$H/alc1220.txt}" >"$T/out"; cat "$T/out"
 [ $# -gt 0 ] && exit
 for want in "init 0: Realtek ALC1220" "out 14 dac 02" "out 15 dac 03" "out 16 dac 04" "out 1b dac 05" "in 18 adc 08" \
@@ -37,3 +37,21 @@ for want in "init 0: Realtek ALC294" "pci subsystem 1df31043" "default 0" \
   grep -q "^$want" "$T/zen" || { cat "$T/zen"; echo "FAILED: no '$want'" >&2; exit 1; }
 done
 echo "ALC294 synthetic topology ok"
+
+# Pin 15 may be the primary speaker. The unverified DAC is still index 0.
+sed -e 's/0x90170110/0x90170112/' -e 's/0x90170111/0x90170110/'   "$H/alc294-zenbook.txt" >"$T/primary.txt"
+expect_route() {
+  "$T/t" "$1" >"$T/route"
+  grep -qF "$2" "$T/route" && grep -qF "$3" "$T/route" ||
+    { cat "$T/route"; echo "FAILED speaker route: $2 / $3" >&2; exit 1; }
+}
+expect_route "$T/primary.txt" "primary 15 dac 02 secondary 14 mic 19" "15 ctl 40 sel 1"
+sed 's/0x06 0x02 0x03/0x06 0x03 0x02/' "$T/primary.txt" >"$T/reordered.txt"
+expect_route "$T/reordered.txt" "primary 15 dac 03 secondary 14 mic 19" "15 ctl 40 sel 1"
+# Same codec, other board: the generic route remains untouched.
+sed 's/0x1df31043/0x12341043/' "$T/primary.txt" >"$T/other-board.txt"
+expect_route "$T/other-board.txt" "primary 15 dac 06 secondary 14 mic 19" "15 ctl 40 sel 0"
+# No valid converter on the quirked pin: don't use unverified DAC 06.
+sed 's/0x06 0x02 0x03/0x06/' "$T/primary.txt" >"$T/no-route.txt"
+expect_route "$T/no-route.txt" "primary 14 dac 02 secondary ffffffff mic 19" "volume group: 02 14"
+echo "board-scoped speaker routing ok"

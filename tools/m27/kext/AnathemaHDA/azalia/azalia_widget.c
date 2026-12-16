@@ -55,6 +55,68 @@ static const char *line_colors[16] = {
 	"unk", "blk", "gry", "blu", "grn", "red", "org", "yel",
 	"pur", "pnk", "0xa", "0xb", "0xc", "0xd", "wht", "oth"};
 
+/* Anathema: optional fixed-speaker connection restrictions by board.
+ * Never compact the hardware connection list: verbs use its original indices.
+ */
+static const struct {
+	uint32_t codec, subsystem;
+	nid_t pin, sources[2];
+} speaker_routes[] = {
+	{ 0x10ec0294, 0x1df31043, 0x15, { 0x02, 0x03 } },
+};
+
+static int
+speaker_route_restricted(const codec_t *codec, const widget_t *w)
+{
+	if (w->type != COP_AWTYPE_PIN_COMPLEX ||
+	    w->d.pin.device != CORB_CD_SPEAKER ||
+	    CORB_CD_PORT(w->d.pin.config) != CORB_CD_FIXED)
+		return -1;
+	for (unsigned i = 0; i < sizeof(speaker_routes) / sizeof(speaker_routes[0]); i++)
+		if (speaker_routes[i].codec == codec->vid &&
+		    speaker_routes[i].subsystem == codec->subid &&
+		    speaker_routes[i].pin == w->nid)
+			return i;
+	return -1;
+}
+
+static int
+speaker_route_allowed(const codec_t *codec, const widget_t *w, int slot)
+{
+	int rule = speaker_route_restricted(codec, w);
+	if (rule < 0)
+		return 1;
+	if (slot < 0 || slot >= w->nconnections)
+		return 0;
+	nid_t source = w->connections[slot];
+	if (source != speaker_routes[rule].sources[0] &&
+	    source != speaker_routes[rule].sources[1])
+		return 0;
+	return azalia_widget_enabled(codec, source) &&
+	    codec->w[source].type == COP_AWTYPE_AUDIO_OUTPUT &&
+	    !(codec->w[source].widgetcap & COP_AWCAP_DIGITAL);
+}
+
+static int
+speaker_route_init(codec_t *codec, widget_t *w)
+{
+	if (speaker_route_restricted(codec, w) < 0 ||
+	    speaker_route_allowed(codec, w, w->selected))
+		return 0;
+	for (int i = 0; i < w->nconnections; i++) {
+		if (!speaker_route_allowed(codec, w, i))
+			continue;
+		int err = azalia_comresp(codec, w->nid,
+		    CORB_SET_CONNECTION_SELECT_CONTROL, i, 0);
+		if (!err)
+			w->selected = i;
+		return err;
+	}
+	/* Do not route this pin to an unverified converter. */
+	w->enable = 0;
+	return 0;
+}
+
 int	azalia_codec_find_inputmixer(codec_t *);
 int	azalia_codec_select_micadc(codec_t *);
 int	azalia_codec_sort_pins(codec_t *);
@@ -201,6 +263,12 @@ azalia_codec_init(codec_t *this)
 		if (this->qrks & AZ_QRK_WID_MASK) {
 			azalia_codec_widget_quirks(this, i);
 		}
+	}
+
+	FOR_EACH_WIDGET(this, i) {
+		err = speaker_route_init(this, &this->w[i]);
+		if (err)
+			return err;
 	}
 
 	this->na_dacs = this->na_dacs_d = 0;
@@ -715,6 +783,8 @@ azalia_codec_select_dacs(codec_t *this)
 			/* find a different dac */
 			conv = -1;
 			for (j = 0; j < w->nconnections; j++) {
+				if (!speaker_route_allowed(this, w, j))
+					continue;
 				if (!azalia_widget_enabled(this,
 				    w->connections[j]))
 					continue;
@@ -781,6 +851,8 @@ azalia_codec_select_spkrdac(codec_t *this)
 		conn = conv = -1;
 		w = &this->w[this->speaker];
 		for (i = 0; i < w->nconnections; i++) {
+			if (!speaker_route_allowed(this, w, i))
+				continue;
 			conv = azalia_codec_find_defdac(this,
 			    w->connections[i], 1);
 			for (j = 0; j < nconv; j++)
@@ -802,6 +874,8 @@ azalia_codec_select_spkrdac(codec_t *this)
 				if (w->nconnections == 1)
 					w = &this->w[this->opins[0].nid];
 				for (j = 0; j < w->nconnections; j++) {
+					if (!speaker_route_allowed(this, w, j))
+						continue;
 					conv = azalia_codec_find_defdac(this,
 					    w->connections[j], 1);
 					if (conv != this->opins[0].conv) {
@@ -829,6 +903,8 @@ azalia_codec_select_spkrdac(codec_t *this)
 		conn = conv = -1;
 		w = &this->w[this->speaker2];
 		for (i = 0; i < w->nconnections; i++) {
+			if (!speaker_route_allowed(this, w, i))
+				continue;
 			conv = azalia_codec_find_defdac(this,
 			    w->connections[i], 1);
 			if (this->qrks & AZ_QRK_ROUTE_SPKR2_DAC) {
