@@ -16,6 +16,7 @@
 #include <IOKit/pci/IOPCIDevice.h>
 #include <IOKit/hid/IOHIDDevice.h>
 #include <IOKit/hid/IOHIDDeviceKeys.h>
+#include <pexpert/pexpert.h>
 #include "i2chid.h"
 
 enum { kPollMs = 8, kMaxDevices = 4, kMaxInput = 1024 };
@@ -75,6 +76,8 @@ public:
     IORegistryEntry *node;          // in the ACPI plane
     uint8_t address;
     uint8_t buffer[kMaxInput];
+    uint64_t traceID = 0;
+    HIDDispatchTrace dispatchTrace;
     IOInterruptEventSource *interrupt;      // none: polled
 
     IOReturn newReportDescriptor(IOMemoryDescriptor **descriptor) const override {
@@ -113,7 +116,15 @@ public:
         if (!n) return;
         IOBufferMemoryDescriptor *d = IOBufferMemoryDescriptor::withBytes(buffer + 2, n, kIODirectionOut);
         if (!d) return;
-        handleReport(d, kIOHIDReportTypeInput, 0);
+        // The return status describes this call, not a delivered input event.
+        const IOReturn result = handleReport(d, kIOHIDReportTypeInput, 0);
+        const unsigned events = dispatchTrace.record(traceID != 0, result == kIOReturnSuccess);
+        if (events & HIDDispatchTrace::FirstAttempt)
+            IOLog("AnathemaI2CHID: trace id=%llx first handleReport status=%x\n",
+                  (unsigned long long)traceID, (unsigned)result);
+        if (events & HIDDispatchTrace::FirstSuccess)
+            IOLog("AnathemaI2CHID: trace id=%llx first handleReport returned success\n",
+                  (unsigned long long)traceID);
         d->release();
     }
 };
@@ -217,7 +228,7 @@ class AnathemaI2CHID : public IOService {
               c.timing.standard ? "standard" : "fast", c.timing.ss_hcnt ? ", SSCN" : "", c.timing.fs_hcnt ? ", FMCN" : "");
     }
 
-    void addDevice(IORegistryEntry *child) {
+    void addDevice(IORegistryEntry *child, const IORegistryPlane *plane) {
         uint8_t address = 0, raw[30];
         uint16_t reg = 0;
         OSObject *o = evaluate(child, "_CRS");
@@ -242,6 +253,13 @@ class AnathemaI2CHID : public IOService {
         }
         h->startUp();
         if (!h->init()) { h->release(); return; }
+        unsigned trace = 0;
+        if (PE_parse_boot_argn("ani2ctrace", &trace, sizeof(trace)) && trace == 1) {
+            h->traceID = child->getRegistryEntryID();
+            if (h->traceID)
+                IOLog("AnathemaI2CHID: trace id=%llx controller=%s child=%s\n",
+                      (unsigned long long)h->traceID, node->getName(plane), child->getName(plane));
+        }
         const char *failed = nullptr;
         // 27's IOHIDEventDriver matches this property, which IOHIDInterface takes from the device: without it nothing
         // turns the reports into events
@@ -436,7 +454,7 @@ public:
         while (it) {
             IORegistryEntry *child = OSDynamicCast(IORegistryEntry, it->getNextObject());
             if (!child) break;
-            addDevice(child);
+            addDevice(child, plane);
         }
         OSSafeReleaseNULL(it);
         if (!count) return false;

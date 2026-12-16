@@ -195,3 +195,16 @@ static inline int crs_gpio_int(const uint8_t *crs, size_t len, uint16_t *pin, ui
     }
     return 0;
 }
+
+struct HIDDispatchTrace {
+    enum : unsigned { FirstAttempt = 1u, FirstSuccess = 2u };
+    unsigned seen = 0;
+
+    unsigned record(bool enabled, bool success) {
+        if (!enabled) return 0;
+        const unsigned now = FirstAttempt | (success ? FirstSuccess : 0u);
+        const unsigned fresh = now & ~seen;
+        seen |= now;
+        return fresh;
+    }
+};

@@ -35,8 +35,19 @@ static void wr(void *c, uint32_t r, uint32_t v) {
 static void dl(void *, uint32_t) {}
 
 int main() {
+    HIDDispatchTrace touchpad, touchscreen;
+    using Trace = HIDDispatchTrace;
+    assert(touchscreen.record(false, false) == 0);
+    assert(touchscreen.record(false, true) == 0);
+    assert(touchscreen.record(true, false) == Trace::FirstAttempt);
+    assert(touchpad.record(true, true) == (Trace::FirstAttempt | Trace::FirstSuccess));
+    assert(touchscreen.record(true, true) == Trace::FirstSuccess);
+    assert(touchscreen.record(true, true) == 0);
+    assert(touchpad.record(true, false) == 0);
+    assert(touchpad.record(true, true) == 0);
+
     Fake f;
-    DWBus b = {rd, wr, dl, &f};
+    DWBus b = {rd, wr, dl, &f, {}};
     assert(dw_init(&b, 0x2c) && f.reg[DW_TAR / 4] == 0x2c && f.reg[DW_ENABLE / 4] == 1 && f.reg[DW_FS_HCNT / 4]);
 
     const uint8_t w[2] = {0x20, 0x00};
