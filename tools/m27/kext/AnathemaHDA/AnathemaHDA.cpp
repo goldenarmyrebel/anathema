@@ -276,6 +276,31 @@ bool AnathemaHDADevice::setUpInterrupt()
 
 // --- codec --------------------------------------------------------------------
 
+// Preserve the Zenbook capture inventory using azalia's parsed, enabled graph.
+static void logZenbookCaptureCandidates(codec_t *c, unsigned inputStreams)
+{
+	if (c->vid != 0x10ec0294 || c->subid != 0x1df31043 ||
+	    !c->w || c->wstart < 0 || c->wend <= c->wstart || c->wend > 256)
+		return;
+	LOG("Zenbook capture inventory: %u input streams", inputStreams);
+	for (nid_t adc = c->wstart; adc < c->wend; ++adc) {
+		const widget_t *w = &c->w[adc];
+		if (w->type != COP_AWTYPE_AUDIO_INPUT || !azalia_widget_enabled(c, adc))
+			continue;
+		for (nid_t pin = c->wstart; pin < c->wend; ++pin) {
+			const widget_t *in = &c->w[pin];
+			if (in->type != COP_AWTYPE_PIN_COMPLEX || !azalia_widget_enabled(c, pin) ||
+			    !(in->d.pin.cap & COP_PINCAP_INPUT) ||
+			    CORB_CD_PORT(in->d.pin.config) == CORB_CD_NONE ||
+			    azalia_codec_fnode(c, pin, adc, 0) < 0)
+				continue;
+			LOG("capture candidate adc %02x <- pin %02x default %08x caps %08x digital %u",
+			    (unsigned)adc, (unsigned)pin, in->d.pin.config, in->d.pin.cap,
+			    (unsigned)((w->widgetcap & COP_AWCAP_DIGITAL) != 0));
+		}
+	}
+}
+
 // the first codec with analog jacks; HDMI ones (a graphics card's) are not for us
 bool AnathemaHDADevice::openCodec()
 {
@@ -293,6 +318,7 @@ bool AnathemaHDADevice::openCodec()
 		int err = azalia_codec_init(&codec);
 		if (!err && codec.codec_type == AZ_CODEC_TYPE_ANALOG && codec.dacs.ngroups > 0 && !azalia_mixer_default(&codec)) {
 			LOG("codec %d: %s (%08x, subsystem %08x)", a, codec.name ? codec.name : "unknown", codec.vid, codec.subid);
+			logZenbookCaptureCandidates(&codec, HDA_GCAP_ISS(gcap));
 			codecOpen = true;
 			return true;
 		}
