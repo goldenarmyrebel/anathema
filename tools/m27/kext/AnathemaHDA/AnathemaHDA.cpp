@@ -2,6 +2,7 @@
 #include <IOKit/IOLib.h>
 #include <IOKit/audio/IOAudioBlitterLibDispatch.h>
 #include <kern/clock.h>
+#include <sys/param.h>
 
 OSDefineMetaClassAndStructors(AnathemaHDADevice, IOAudioDevice)
 OSDefineMetaClassAndStructors(AnathemaHDAEngine, IOAudioEngine)
@@ -453,7 +454,7 @@ void AnathemaHDADevice::setUpRouting()
 		mc.un.value.num_channels = 2;
 		int steps = COP_AMPCAP_NUMSTEPS(w->inamp_cap);
 		if (steps && (w->widgetcap & COP_AWCAP_INAMP)) {
-			int max = AUDIO_MAX_GAIN - AUDIO_MAX_GAIN % steps, boost = mic ? IOMin(kMicBoostSteps, steps) : 0;
+			int max = AUDIO_MAX_GAIN - AUDIO_MAX_GAIN % steps, boost = mic ? MIN(kMicBoostSteps, steps) : 0;
 			mc.un.value.level[0] = mc.un.value.level[1] = (u_char)(boost * max / steps);
 			azalia_mixer_set(&codec, pin, 0, &mc);
 		}
@@ -480,7 +481,7 @@ void AnathemaHDADevice::setVolume(SInt32 v)
 	mixer_ctrl_t mc = {};
 	mc.type = AUDIO_MIXER_VALUE;
 	mc.un.value.num_channels = 2;
-	mc.un.value.level[0] = mc.un.value.level[1] = (u_char)(IOMin(v, steps) * (AUDIO_MAX_GAIN / steps));
+	mc.un.value.level[0] = mc.un.value.level[1] = (u_char)(MIN(v, steps) * (AUDIO_MAX_GAIN / steps));
 	azalia_mixer_set(&codec, codec.playvols.master, MI_TARGET_PLAYVOL, &mc);
 	// the DACs of the surround jacks are not in azalia's group
 	const convgroup_t *g = &codec.dacs.groups[0];
@@ -589,7 +590,7 @@ void AnathemaHDADevice::setInput(int i, SInt32 gain, bool mute)
 {
 	nid_t adc = inputs[i].adc;
 
-	inputs[i].gain = IOMin(gain, (SInt32)COP_AMPCAP_NUMSTEPS(adcCaps));
+	inputs[i].gain = MIN(gain, (SInt32)COP_AMPCAP_NUMSTEPS(adcCaps));
 	inputs[i].muted = mute;
 	if (!adc || !(codec.w[adc].widgetcap & COP_AWCAP_INAMP))
 		return;
@@ -827,7 +828,7 @@ bool AnathemaHDAEngine::addFormats(IOAudioStream *stream)
 					chosen = fmt;
 					chosenRate = sr;
 				}
-				channels = IOMax(channels, ch);	// for the buffer's size
+				channels = MAX(channels, ch);	// for the buffer's size
 			}
 		}
 	}
@@ -1038,7 +1039,7 @@ IOReturn AnathemaHDAEngine::performAudioEngineStop()
 		for (UInt32 i = 0; i < kFrames * channels; i++) {
 			SInt32 v = frameBytes == channels * 2 ? ((SInt16 *)bufMem->getBytesNoCopy())[i] * 65536 :
 								((SInt32 *)bufMem->getBytesNoCopy())[i];
-			peak = IOMax(peak, (UInt32)(v < 0 ? -(SInt64)v : v));
+			peak = MAX(peak, (UInt32)(v < 0 ? -(SInt64)v : v));
 		}
 		LOG("the last buffer recorded peaks at %u.%02u%% of full scale", (UInt32)((UInt64)peak * 100 >> 31),
 		    (UInt32)(((UInt64)peak * 10000 >> 31) % 100));
