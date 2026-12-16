@@ -10,6 +10,11 @@ pub fn intx_wanted(vectors: &[u32]) -> bool {
     vectors.contains(&1) && vectors.iter().all(|&n| n <= 1)
 }
 
+/// Opt-in to the fallback on mixed-vector machines. Leave the driver alone if no controller was found.
+pub fn intx_wanted_with_override(vectors: &[u32], force: bool) -> bool {
+    intx_wanted(vectors) || (force && !vectors.is_empty())
+}
+
 /// ECAM base, first and last bus of PCI segment 0 from an MCFG table
 pub fn mcfg_segment0(mcfg: &[u8]) -> Option<(u64, u8, u8)> {
     mcfg.get(44..)?.chunks_exact(16).find_map(|e| {

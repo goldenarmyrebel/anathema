@@ -219,3 +219,31 @@ pub fn xsdt_with_tables(xsdt: &[u8], tables: &[&[u8]], base: u64) -> Option<Vec<
     nx.extend_from_slice(&body);
     Some(nx)
 }
+
+use alloc::{format, string::String};
+/// File name the loader saves firmware AML table number `index` under (the DSDT apart, SSDTs count from 0).
+pub fn saved_table_name(t: &[u8], index: usize) -> String {
+    if t.starts_with(b"DSDT") {
+        return String::from("DSDT.aml");
+    }
+    let id: String = t
+        .get(16..24)
+        .unwrap_or(&[])
+        .iter()
+        .filter(|c| c.is_ascii_alphanumeric() || **c == b'_' || **c == b'-')
+        .map(|&c| c as char)
+        .collect();
+    format!("SSDT-{}-{}.aml", index, id)
+}
+
+/// True if `name` in \anathema\acpi is a copy of a firmware table that loaders before \anathema\firmware-acpi saved
+/// there. Those must not be loaded: they repeat this PC's tables, or come from another PC or an older BIOS. Only
+/// the exact name the loader gave that very table counts, so tables people add themselves (SSDT-EC.aml) still load.
+pub fn is_saved_table(name: &str, t: &[u8]) -> bool {
+    let Some(stem) = name.len().checked_sub(4).and_then(|n| name.get(..n)) else { return false };
+    if stem.eq_ignore_ascii_case("DSDT") {
+        return t.starts_with(b"DSDT");
+    }
+    let index = stem.split('-').nth(1).and_then(|i| i.parse().ok());
+    t.starts_with(b"SSDT") && index.is_some_and(|i| saved_table_name(t, i).eq_ignore_ascii_case(name))
+}

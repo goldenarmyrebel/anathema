@@ -69,3 +69,14 @@ fn usb_handoff_helpers() {
     assert_eq!(ehci_legacy_cap(0x68, &mut |o| cfg(o)), Some(0x68));
     assert_eq!(ehci_legacy_cap(0, &mut |o| cfg(o)), None);
 }
+
+
+#[test]
+fn forced_intx_is_opt_in_and_requires_a_discovered_controller() {
+    use anathema_xboot::xhci::intx_wanted_with_override;
+    assert!(!intx_wanted_with_override(&[1, 8], false));
+    assert!(intx_wanted_with_override(&[1, 8], true));
+    assert!(intx_wanted_with_override(&[1, 1], false));
+    assert!(!intx_wanted_with_override(&[], true));
+    assert!(!intx_wanted_with_override(&[8], false));
+}

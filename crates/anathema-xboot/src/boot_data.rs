@@ -287,12 +287,17 @@ pub fn set_boot_args_video(
     height: u32,
     verbose: bool,
 ) -> bool {
-    if ba.len() < 1248 || fb == 0 {
+    if ba.len() < 1248 || fb == 0 || width == 0 || height == 0 || stride_pixels < width {
+        return false;
+    }
+    let Some(row) = stride_pixels.checked_mul(4) else {
+        return false;
+    };
+    if fb.checked_add(u64::from(row) * u64::from(height) - 1).is_none() {
         return false;
     }
     let disp: u32 = if verbose { 2 } else { 1 };
-    let row = stride_pixels * 4;
-    if fb < 0x1_0000_0000 {
+    if fb + (u64::from(row) * u64::from(height) - 1) < 0x1_0000_0000 {
         ba[1048..1052].copy_from_slice(&(fb as u32).to_le_bytes());
         ba[1052..1056].copy_from_slice(&disp.to_le_bytes());
         ba[1056..1060].copy_from_slice(&row.to_le_bytes());
@@ -410,4 +415,18 @@ pub fn ring_text(buf: &[u8], bufx: usize) -> Vec<u8> {
 pub fn parse_gop_mode(s: &str) -> Option<(usize, usize)> {
     let (w, h) = s.trim().split_once(['x', 'X'])?;
     Some((w.trim().parse().ok()?, h.trim().parse().ok()?))
+}
+
+/// The loader still uses the firmware's 64-bit mapping up to handoff. Only
+/// its own progress bands may use this address, never the 32-bit kernel hooks.
+pub fn loader_band_base(base: u64, bytes: usize, stride: usize, height: usize, verbose: bool) -> Option<u64> {
+    // Last band starts at row 52 and occupies six lines.
+    let needed = stride.checked_mul(4 * 58)?;
+    if base == 0 || base & 3 != 0 || stride == 0 || height < 58 || needed > bytes
+        || base.checked_add(needed as u64)? > 1 << 47
+        || (base >= 1 << 32 && !verbose)
+    {
+        return None;
+    }
+    Some(base)
 }

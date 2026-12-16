@@ -679,3 +679,21 @@ The native Windows guest reached APFS root and launchd, and loginwindow appears 
 ### Driver source snapshot for the Zenbook branch
 
 Source snapshot scope: ALC294 capture-route diagnostics and playback validation; MT7925 firmware/USB HCI fixtures; Radeon PCI/DMA diagnostic, private address-space staging, fixed gfx1150 compute image, queue ordering and Metal acceptance source. The push regression passed six Radeon native C++ fixtures, five Radeon compute/Metal C fixtures, five Radeon firmware parser tests, the HDA topology and playback tests, the combined MT7925 firmware/PCI/Bluetooth fixtures, and the reproducible gfx1150 shader build. The new Radeon implementation is experimental: no driver attaches in the regular build, no 880M command ran on hardware, and there is no system Metal integration. Windows QEMU desktop is the separate virtual-graphics control. Keep generated binaries, Apple files, firmware and reference code out of Git. PR #111 remains a separate disposable NVRAM experiment; #112 and the unrelated local xboot edits are not part of this driver snapshot.
+
+### 2026-12-16 MSI pair and beta loader control
+
+Both supplied boot-share runs kept MSI, added 16 saved SSDTs and had zero
+previous kernel-log bytes. The normal run ends at step 9, the no-iommu run
+at 8a. Neither establishes a kernel failure or a successful IOMMU change.
+Backported saved AML filtering, no-xintx precedence and verbose 64-bit GOP
+bands. Kept the 32-bit kernel markers restricted to low addresses.
+Beta EFI SHA256 c27bc091bfaafa2a5526eb8bc8936307d15bba8f9089d54fcc23e4e33383f350.
+A disposable WHPX USB overlay reached root 46.5 s, launchd 52.2 s,
+loginwindow 95 s and populated Applications with Dock by 250 s. Black
+background persists. Normal exit after the 280-second frame. A mismatched
+final loader previously skipped patches on this beta and exited after
+14 seconds. Do not deploy that combination. No physical drives written.
+Next native test should keep firmware IOMMU settings, use no-xintx and
+verbose output, preserve logs and photograph the bands. Blue follows exit,
+green kernel copy, yellow kext install, cyan patches, magenta before jump.
+Upstream driver reviews are #248 through #252. Loader review #247 targets main.
