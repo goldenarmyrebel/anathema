@@ -20,4 +20,7 @@ clang++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined \
 Next: once the Zenbook boots natively, confirm the inventory log and scanout; build a real
 firmware, memory and command-queue backend against public AMD documentation and audited
 compatible sources. Verify the native scratch-buffer operation before wiring any Metal or
-WindowServer integration. See docs/zenbook-radeon-accel.md.
+WindowServer integration. The private VM staging code checks all four
+CPU backing pages before synchronization. This does not confirm GPU visibility.
+Run test_radeon_private_vm_image.cpp with the same host flags to check corruption
+and short copies. The default probe does not stage page tables or submit work.

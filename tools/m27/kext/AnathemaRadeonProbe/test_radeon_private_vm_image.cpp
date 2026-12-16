@@ -11,6 +11,13 @@ int main() {
     PrivateVmImage image{};
     assert(stage_private_vm(mode, va, pages, scratch, image));
     assert(image.encoded_root == 0x1003 && image.leaf_index == 400);
+    auto copy = image;
+    assert(vm_page_matches(image, 0, copy.page[0], 4096));
+    assert(!vm_page_matches(image, 4, copy.page[0], 4096));
+    assert(!vm_page_matches(image, 0, nullptr, 4096));
+    assert(!vm_page_matches(image, 0, copy.page[0], 4095));
+    copy.page[3][511] = 1;
+    assert(!vm_page_matches(image, 3, copy.page[3], 4096));
     const unsigned indices[]{255, 5, 511, 400};
     for (unsigned level = 0; level < 4; ++level)
         for (unsigned i = 0; i < 512; ++i)

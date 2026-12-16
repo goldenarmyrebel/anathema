@@ -54,6 +54,7 @@ ScratchDmaResult IokitPrivateVm::stage_for_device(IOService *provider,
         // storage; this does not replace GPU-hub/cache visibility barriers.
         if (page.memory_->writeBytes(0, workspace.page[level - 1], kScratchPageBytes) !=
                 kScratchPageBytes ||
+            !vm_page_matches(workspace, level - 1, page.memory_->getBytesNoCopy(), page.memory_->getLength()) ||
             page.command_->synchronize(kIODirectionOut) != kIOReturnSuccess) {
             ok = false;
             break;

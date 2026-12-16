@@ -14,6 +14,16 @@ struct PrivateVmImage {
     unsigned leaf_index;
 };
 
+// CPU backing only. A correct copy says nothing about GPU visibility.
+inline bool vm_page_matches(const PrivateVmImage &image, unsigned level, const void *storage, uint64_t bytes) {
+    if (!storage || bytes != kScratchPageBytes || level >= kPrivateVmLevels) return false;
+    const auto *actual = static_cast<const unsigned char *>(storage);
+    const auto *expected = reinterpret_cast<const unsigned char *>(image.page[level]);
+    for (unsigned i = 0; i < kScratchPageBytes; ++i)
+        if (actual[i] != expected[i]) return false;
+    return true;
+}
+
 inline void clear_private_vm_image(PrivateVmImage &out) {
     out.encoded_root = 0;
     out.leaf_index = 0;
