@@ -30,6 +30,15 @@ int main() {
     assert(mt7925::hci(desc, sizeof(desc), h));
     assert(h.events == 0x81 && h.rx == 0x82 && h.tx == 2);
     for (unsigned n = 0; n < 30; ++n) assert(!mt7925::hci(desc, n, h));
+    unsigned char config[9 + sizeof(desc)] = {9,2,9 + sizeof(desc),0,2,1,0,0x80,1};
+    for (unsigned i=0; i<sizeof(desc); ++i) config[9+i] = desc[i];
+    assert(mt7925::active_hci(config, sizeof(config), 9, h));
+    for (unsigned i=0; i<=sizeof(config); ++i) {
+        if (i!=9) assert(!mt7925::active_hci(config, sizeof(config), i, h));
+    }
+    assert(!mt7925::active_hci(config, sizeof(config)-1, 9, h));
+    config[9] = 0;
+    assert(!mt7925::active_hci(config, sizeof(config), 12, h));
     desc[18] = 0x81;
     assert(!mt7925::hci(desc, sizeof(desc), h));
     desc[18] = 0x82;

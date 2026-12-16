@@ -65,3 +65,18 @@ inline bool hci(const unsigned char *p, unsigned size, HciEndpoints &out) {
     return true;
 }
 }
+
+namespace mt7925 {
+// Walk only bytes within the active USB configuration and require an
+// exact interface descriptor boundary before inspecting its endpoints.
+inline bool active_hci(const unsigned char *config, unsigned size, unsigned offset, HciEndpoints &out) {
+    if (!config || size < 9 || config[0] != 9 || config[1] != 2 ||
+        (config[2] | unsigned(config[3]) << 8) != size || offset >= size) return false;
+    unsigned i = 9;
+    while (i < offset) {
+        if (config[i] < 2 || config[i] > offset - i) return false;
+        i += config[i];
+    }
+    return i == offset && hci(config + i, size - i, out);
+}
+}
