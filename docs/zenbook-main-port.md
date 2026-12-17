@@ -157,3 +157,14 @@ Both I2C fixtures passed ASan/UBSan and the x86_64 kext linked in WSL
 ~/zenpad.oecpuP. No deployment or native validation. The earlier beta
 candidate does not include this change. Next capture native report timing
 and verify scrolling before tuning the gap or scaling factors.
+
+### Metal draw test for native and VirtIO boots
+Updated the shared Metal client to draw from compute output and blit a private
+RGBA8Uint target to a separate CPU buffer. All five portable C tests passed
+under Clang 18 with address and undefined behavior sanitizers, including
+individual mutations of all 1,024 bytes. The manual metal-probe workflow
+has only been parsed locally. No Mac build or GPU execution verified.
+Run the same executable separately with --virtio in QEMU and without
+arguments on the Zenbook. Record the registry ID, PCI match and exit status.
+Exit 4 means the device selection failed before any GPU work. The software
+display path still needs a Metal provider on each target. No boot media changed.

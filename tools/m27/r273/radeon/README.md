@@ -2,11 +2,15 @@
 
 No installer and no kernel or graphics configuration changes. The probe enumerates Metal devices,
 walks each registry object to a PCI parent, and runs only on a unique 1002:150e / 1043:1df3 match.
-The shader overwrites 256 sentinel words. Completion, exact output, and valid Metal GPU times are
+The compute shader overwrites 256 sentinel words. A full-screen triangle reads
+those words in the fragment shader and draws a private 64 × 4 RGBA8Uint texture.
+A blit copies that texture to a separate shared buffer. The CPU checks every
+word and every channel after the command completes. Exact output and valid Metal GPU times are
 all needed to pass. A missing device, ambiguous device, or missing timing does not count as success.
 This does not validate WindowServer, the internal panel, brightness, video decoding or suspend.
 
-Compile on a machine with an Apple macOS SDK, then run on the test system after native boot:
+The manual Metal probe workflow builds the Intel executable on macOS without
+running it. Alternatively, compile with an Apple macOS SDK and run after native boot.
 ```sh
 xcrun --sdk macosx clang -arch x86_64 -mmacosx-version-min=12.0 -fobjc-arc -fblocks \
   -Wall -Wextra -Werror -framework Foundation -framework Metal -framework IOKit \

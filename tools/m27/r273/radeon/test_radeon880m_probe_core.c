@@ -18,6 +18,19 @@ int main(void)
     assert(words[0] == 0x13579bdfu);
     assert(words[1] == 0x8d60e26fu);
     assert(first_bad_word(words, 256) == 256);
+    uint8_t rgba[4 * probe_pixels] = {0};
+    assert(first_bad_pixel(rgba) == 0);
+    for (size_t i = 0; i < probe_pixels; ++i) {
+        uint32_t v = words[i];
+        for (unsigned c = 0; c < 4; ++c, v /= 256)
+            rgba[4 * i + c] = (uint8_t)v;
+    }
+    assert(first_bad_pixel(rgba) == probe_pixels);
+    for (size_t b = 0; b < sizeof rgba; ++b) {
+        rgba[b] ^= 1;
+        assert(first_bad_pixel(rgba) == b / 4);
+        rgba[b] ^= 1;
+    }
     words[127] ^= 1;
     assert(first_bad_word(words, 256) == 127);
     assert(valid_gpu_clock(0.01, 0.02));

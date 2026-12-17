@@ -26,6 +26,19 @@ static inline uint32_t probe_expected(uint32_t index)
     return (UINT32_C(0x13579bdf) ^ (index * UINT32_C(2654435761))) + index;
 }
 
+enum { probe_width = 64, probe_height = 4, probe_pixels = probe_width * probe_height };
+
+static inline size_t first_bad_pixel(const uint8_t *rgba)
+{
+    for (size_t i = 0; i < probe_pixels; ++i) {
+        uint32_t value = probe_expected((uint32_t)i);
+        for (unsigned c = 0; c < 4; ++c)
+            if (rgba[4 * i + c] != (uint8_t)(value >> (8 * c)))
+                return i;
+    }
+    return probe_pixels;
+}
+
 static inline bool valid_gpu_clock(double start, double end)
 {
     return isfinite(start) && isfinite(end) && start > 0.0 && end > start;

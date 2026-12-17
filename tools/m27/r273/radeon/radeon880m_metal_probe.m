@@ -58,12 +58,20 @@ static PciId pci_id(uint64_t registry_id)
 
 static int run_probe(id<MTLDevice> gpu)
 {
-    NSUInteger n = 256;
+    NSUInteger n = probe_pixels;
     NSString *source =
         @"#include <metal_stdlib>\n"
          "using namespace metal;\n"
          "kernel void pattern(device uint *out [[buffer(0)]], uint i [[thread_position_in_grid]]) {\n"
          "    out[i] = (0x13579bdfu ^ (i * 2654435761u)) + i;\n"
+         "}\n"
+         "vertex float4 cover(uint i [[vertex_id]]) {\n"
+         "    return float4(i == 1 ? 3.0f : -1.0f, i == 2 ? 3.0f : -1.0f, 0, 1);\n"
+         "}\n"
+         "fragment uint4 unpackWord(float4 pos [[position]], device const uint *words [[buffer(0)]],\n"
+         "                          constant uint &stride [[buffer(1)]]) {\n"
+         "    uint v = words[uint(pos.y) * stride + uint(pos.x)];\n"
+         "    return uint4(v, v >> 8, v >> 16, v >> 24) & 255u;\n"
          "}\n";
     NSError *error = nil;
     id<MTLLibrary> lib = [gpu newLibraryWithSource:source options:nil error:&error];
@@ -98,6 +106,49 @@ static int run_probe(id<MTLDevice> gpu)
     [encoder dispatchThreadgroups:MTLSizeMake(n / width, 1, 1)
             threadsPerThreadgroup:MTLSizeMake(width, 1, 1)];
     [encoder endEncoding];
+    // Keep compute, draw and blit on one tracked command buffer. No CPU upload
+    // between passes and no dependency on window server or a display surface.
+    MTLRenderPipelineDescriptor *desc = [MTLRenderPipelineDescriptor new];
+    desc.vertexFunction = [lib newFunctionWithName:@"cover"];
+    desc.fragmentFunction = [lib newFunctionWithName:@"unpackWord"];
+    desc.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA8Uint;
+    if (!desc.vertexFunction || !desc.fragmentFunction) return 2;
+    id<MTLRenderPipelineState> draw = [gpu newRenderPipelineStateWithDescriptor:desc error:&error];
+    if (!draw) {
+        fprintf(stderr, "FAIL render pipeline: %s\n", error.localizedDescription.UTF8String ?: "unknown");
+        return 2;
+    }
+    MTLTextureDescriptor *td = [MTLTextureDescriptor
+        texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Uint
+        width:probe_width height:probe_height mipmapped:NO];
+    td.storageMode = MTLStorageModePrivate;
+    td.usage = MTLTextureUsageRenderTarget;
+    id<MTLTexture> target = [gpu newTextureWithDescriptor:td];
+    id<MTLBuffer> pixels = [gpu newBufferWithLength:n * 4 options:MTLResourceStorageModeShared];
+    if (!target || !pixels.contents) {
+        fputs("FAIL render target or readback buffer\n", stderr);
+        return 2;
+    }
+    memset(pixels.contents, 0xa5, n * 4);
+    MTLRenderPassDescriptor *pass = [MTLRenderPassDescriptor renderPassDescriptor];
+    pass.colorAttachments[0].texture = target;
+    pass.colorAttachments[0].loadAction = MTLLoadActionClear;
+    pass.colorAttachments[0].storeAction = MTLStoreActionStore;
+    id<MTLRenderCommandEncoder> render = [command renderCommandEncoderWithDescriptor:pass];
+    if (!render) { fputs("FAIL render encoder\n", stderr); return 2; }
+    const uint32_t stride = probe_width;
+    [render setRenderPipelineState:draw];
+    [render setFragmentBuffer:buffer offset:0 atIndex:0];
+    [render setFragmentBytes:&stride length:sizeof stride atIndex:1];
+    [render drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+    [render endEncoding];
+    id<MTLBlitCommandEncoder> blit = [command blitCommandEncoder];
+    if (!blit) { fputs("FAIL blit encoder\n", stderr); return 2; }
+    [blit copyFromTexture:target sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0)
+               sourceSize:MTLSizeMake(probe_width, probe_height, 1)
+                 toBuffer:pixels destinationOffset:0 destinationBytesPerRow:probe_width * 4
+                 destinationBytesPerImage:0];
+    [blit endEncoding];
     dispatch_semaphore_t finished = dispatch_semaphore_create(0);
     [command addCompletedHandler:^(id<MTLCommandBuffer> ignored) {
         (void)ignored;
@@ -119,12 +170,17 @@ static int run_probe(id<MTLDevice> gpu)
                 bad, word[bad], probe_expected((uint32_t)bad));
         return 2;
     }
+    const size_t pixel = first_bad_pixel(pixels.contents);
+    if (pixel != n) {
+        fprintf(stderr, "FAIL RGBA pixel (%zu,%zu)\n", pixel % probe_width, pixel / probe_width);
+        return 2;
+    }
     double start = command.GPUStartTime, end = command.GPUEndTime;
     if (valid_gpu_clock(start, end)) {
-        printf("PASS 256 words validated, GPU time=%.6f s\n", end - start);
+        printf("PASS compute + render + blit validated, GPU time=%.6f s\n", end - start);
         return 0;
     }
-    puts("INCONCLUSIVE 256 words validated; no valid Metal GPU timestamps");
+    puts("INCONCLUSIVE compute and pixels validated without valid Metal GPU timestamps");
     return 3;
 }
 
