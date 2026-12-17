@@ -5,6 +5,7 @@
 #import <dispatch/dispatch.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <string.h>
 
 #include "radeon880m_probe_core.h"
 
@@ -127,8 +128,15 @@ static int run_probe(id<MTLDevice> gpu)
     return 3;
 }
 
-int main(void)
+int main(int argc, const char *argv[])
 {
+    const bool virt = argc == 2 && !strcmp(argv[1], "--virtio");
+    if (argc != 1 && !virt) {
+        fputs("usage: metal-probe [--virtio]\n", stderr);
+        return 1;
+    }
+    const char *target = virt ? "QEMU VirtIO GPU" : "Zenbook Radeon";
+    printf("Target %s\n", target);
     @autoreleasepool {
         id<MTLDevice> match = nil;
         unsigned matches = 0;
@@ -137,10 +145,10 @@ int main(void)
             printf("Metal device=%s registry=%llx pci=%04x:%04x subsystem=%04x:%04x\n",
                    gpu.name.UTF8String ?: "?", (unsigned long long)gpu.registryID,
                    p.vendor, p.device, p.subvendor, p.subsystem);
-            if (zenbook(p)) { match = gpu; ++matches; }
+            if (virt ? virtio_vga(p) : zenbook(p)) { match = gpu; ++matches; }
         }
         if (matches != 1) {
-            printf("SKIP expected one Zenbook Radeon match, found %u\n", matches);
+            printf("SKIP expected one %s match, found %u\n", target, matches);
             return 4;
         }
         return run_probe(match);

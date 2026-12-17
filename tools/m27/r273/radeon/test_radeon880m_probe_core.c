@@ -3,6 +3,10 @@
 
 int main(void)
 {
+    PciId virt = {0x1af4, 0x1050, 0x1af4, 0x1100};
+    assert(virtio_vga(virt) && !zenbook(virt));
+    assert(!virtio_vga((PciId){0x1002, 0x150e, 0x1043, 0x1df3}));
+    assert(!virtio_vga((PciId){0x1af4, 0x1050, 0x1af4, 0x0001}));
     assert(zenbook((PciId){0x1002, 0x150e, 0x1043, 0x1df3}));
     assert(!zenbook((PciId){0x1002, 0x150e, 0x1043, 0x0001}));
     assert(!zenbook((PciId){0x1002, 0x150e, UINT32_MAX, UINT32_MAX}));

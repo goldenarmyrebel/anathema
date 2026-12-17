@@ -11,13 +11,17 @@ cli.add_argument("--finder-view", choices=("recents","applications"), default="r
                  help="open the local Applications folder instead of the default Recents window")
 cli.add_argument("--check-list-view", action="store_true",
                  help="at 240s ask Finder to switch the loaded Applications window to List view")
+cli.add_argument("--video",choices=("VGA","virtio-vga","virtio-vga-gl","VGA+virtio-gpu-gl"),default="VGA")
+cli.add_argument("--cpus",type=int,choices=(4,20),default=4)
+cli.add_argument("--zenbook-io",action="store_true",
+                 help="Use PS/2 input, silent HDA and the later 250s/270s Finder checks")
 a=cli.parse_args()
 if a.check_list_view and a.finder_view!="applications":
  cli.error("--check-list-view requires --finder-view applications")
 pin=json.loads(a.pin.read_text(encoding="utf-8"))
 if pin["format"] != 1 or pin["args"] != {
-    "accelerator":"whpx","cpu":"host","machine":"pc-q35-6.2","cpus":4,
-    "ram_mib":6144,"video":"VGA","storage":"usb-storage behind qemu-xhci","network":"none"
+    "accelerator":"whpx","cpu":"host","machine":"pc-q35-6.2","cpus":a.cpus,
+    "ram_mib":6144,"video":a.video,"storage":"usb-storage behind qemu-xhci","network":"none"
 }:
  raise SystemExit("Unsupported pin schema or machine model")
 base=a.asset_root
@@ -159,6 +163,22 @@ for attempt, (accel,cpu) in enumerate((("whpx","host"),)):
  cmd=[str(exe),"-name","Anathema Windows QEMU control","-machine","pc-q35-6.2","-accel",accel,"-cpu",cpu,"-smp","4","-m","6144","-nodefaults","-no-reboot","-nic","none","-display","none","-device","VGA",
  "-drive",f"if=pflash,format=raw,unit=0,readonly=on,file={out/'OVMF_CODE.fd'}","-drive",f"if=pflash,format=raw,unit=1,file={out/'OVMF_VARS.fd'}",
  "-device","qemu-xhci,id=xhci","-device","usb-storage,bus=xhci.0,drive=guest,bootindex=1","-device","usb-kbd,bus=xhci.0","-device","usb-tablet,bus=xhci.0","-serial","file:"+str(serial),"-qmp",f"tcp:127.0.0.1:{port},server=on,wait=off"]+graph
+ if a.cpus==20:
+  cmd[cmd.index("-smp")+1]="20,sockets=1,cores=10,threads=2"
+ if a.zenbook_io:
+  for usb in ("usb-kbd,bus=xhci.0","usb-tablet,bus=xhci.0"):
+   index=cmd.index(usb)
+   del cmd[index-1:index+1]
+  index=cmd.index("-drive")
+  cmd[index:index]=["-audiodev","none,id=silent","-device","ich9-intel-hda","-device","hda-duplex,audiodev=silent"]
+ if a.video!="VGA":
+  if a.video=="VGA+virtio-gpu-gl":
+   cmd.extend(["-device","virtio-gpu-gl-pci,id=render"])
+  else:
+   cmd[cmd.index("VGA")]=a.video
+  cmd.extend(["-trace","enable=virtio_gpu_*"])
+  if a.video in ("virtio-vga-gl","VGA+virtio-gpu-gl"):
+   cmd[cmd.index("-display")+1]="egl-headless,gl=on"
  if a.storage=="nvme":
   index=cmd.index("usb-storage,bus=xhci.0,drive=guest,bootindex=1")
   cmd[index]="nvme,drive=guest,serial=ANATHEMAPROFILE,bootindex=1"
@@ -183,12 +203,15 @@ for attempt, (accel,cpu) in enumerate((("whpx","host"),)):
     sf=s.makefile("rb")
     print("qmp",sf.readline().decode().strip(),flush=True)
     print(qmp(s,sf,"qmp_capabilities"),flush=True)
+    if a.video!="VGA":
+     (out/"pci.json").write_text(json.dumps(qmp(s,sf,"query-pci")),encoding="utf-8")
     status=qmp(s,sf,"query-status")
     print(status,flush=True)
     profile.event("qmp_status",reply=status)
     # QMP startup can precede accelerator realization.
     if p.poll() is not None: continue
-    for mark in (30,60,90,120,150,180,195,200,210,240,250,280):
+    marks=(30,60,90,120,150,180,195,200,210,240,250)
+    for mark in marks+((270,280) if a.zenbook_io else (280,)):
      while p.poll() is None and time.monotonic()-boot<mark and time.monotonic()-start<288:
       profile.poll()
       time.sleep(.7)
@@ -204,12 +227,12 @@ for attempt, (accel,cpu) in enumerate((("whpx","host"),)):
      except (OSError,ValueError,RuntimeError) as e:
       profile.event("block_sample_error",mark=mark,error=str(e))
       raise
-     if mark==195:
+     if mark==(250 if a.zenbook_io else 195):
       keys=("meta_l","shift","a") if a.finder_view=="applications" else ("meta_l","n")
       key=qmp(s,sf,"send-key",{"keys":[{"type":"qcode","data":k} for k in keys],"hold-time":120})
       print("Finder input",a.finder_view,key,flush=True)
       profile.event("finder_input",view=a.finder_view,reply=key)
-     if mark==240 and a.check_list_view:
+     if mark==(270 if a.zenbook_io else 240) and a.check_list_view:
       key=qmp(s,sf,"send-key",{"keys":[{"type":"qcode","data":k} for k in ("meta_l","2")],"hold-time":120})
       print("Finder view change",key,flush=True)
       profile.event("finder_list_view_input",reply=key)

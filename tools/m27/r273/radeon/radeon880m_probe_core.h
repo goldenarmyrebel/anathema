@@ -15,6 +15,12 @@ static inline bool zenbook(PciId p)
            p.subvendor == 0x1043 && p.subsystem == 0x1df3;
 }
 
+static inline bool virtio_vga(PciId p)
+{
+    return p.vendor == 0x1af4 && p.device == 0x1050 &&
+           p.subvendor == 0x1af4 && p.subsystem == 0x1100;
+}
+
 static inline uint32_t probe_expected(uint32_t index)
 {
     return (UINT32_C(0x13579bdf) ^ (index * UINT32_C(2654435761))) + index;

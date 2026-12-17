@@ -14,6 +14,11 @@ xcrun --sdk macosx clang -arch x86_64 -mmacosx-version-min=12.0 -fobjc-arc -fblo
 ./radeon880m_metal_probe
 ```
 
+For a single QEMU VirtIO GPU use `./radeon880m_metal_probe --virtio`. This selects
+1af4:1050 / 1af4:1100 exclusively. Exit 4 means no unique matching Metal device.
+The software display pipe does not implement a Metal provider. Successful
+readback on a virtual GPU alone cannot establish physical Radeon execution.
+
 Portable fixture:
 ```sh
 clang -std=c17 -Wall -Wextra -Werror -fsanitize=address,undefined \
