@@ -33,6 +33,7 @@ bool bochsProbe(FBHW *h)
 	FBMode m = {};
 	m.hActive = m.srcW = dr(h, XRES);
 	m.vActive = m.srcH = dr(h, YRES);
+	if ((uint64_t)m.srcW * m.srcH * 4 > h->surfMax) return false;
 	m.preferred = 1;
 	if (!(dr(h, ENABLE) & EN_ON) || dr(h, BPP) != 32 || !m.srcW || !m.srcH) {
 		FB_LOG("bochs: firmware mode not 32 bpp linear (en 0x%x bpp %u)", dr(h, ENABLE), dr(h, BPP));
