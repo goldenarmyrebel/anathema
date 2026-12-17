@@ -209,3 +209,16 @@ requested_no_probe_observed. Before changing queue logic, verify
 publication of the secondary device and matching of the diagnostic
 personality in IOKit with a read-only check. No guest was booted anew
 and no physical disk was attached or modified.
+
+### December 17 - native touchpad trial and main sync
+Merged main c4d139f as 945fdbe. Its three changed files are documentation;
+there is no upstream driver source change in this merge. Uncommitted
+graphics work was preserved. The rebuilt 26C5056a touchpad trial reached
+Finder in a disposable VGA VM but did not reach macOS on the Zenbook.
+Windows read-back confirmed that both one-shot files were consumed and
+the four-CPU fallback and loader still match their saved hashes. The
+native log confirms anpadgesture=1, no explicit CPU cap and xusb-primary
+applied, and ends with leaving boot services next. No usable kernel log
+was recovered; the failure does not establish that touchpad code ran.
+Do not re-stage the failed bundle as-is. Confirm the unchanged fallback
+boots natively before designing a single-variable touchpad A/B test.
