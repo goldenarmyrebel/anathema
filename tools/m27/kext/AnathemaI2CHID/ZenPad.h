@@ -3,6 +3,7 @@
 // Scale with residuals so slow moves accumulate. Never bridge contact changes.
 struct ZenPad {
     unsigned ids = 0;
+    uint16_t lastScan = 0;
     int x = 0, y = 0, rx = 0, ry = 0;
     bool pressed = false;
     static int step(int delta, int &residual, int scale) {
@@ -31,7 +32,13 @@ struct ZenPad {
         bool change = click != pressed;
         pressed = click;
         out[0] = 1; out[1] = click; out[2] = out[3] = out[4] = 0;
-        if (!mask || mask != ids) {
+        // A lost lift can leave the same contact ID at a distant position.
+        // HID Scan Time uses 100 us ticks and wraps at 16 bits. Re-anchor
+        // after a gap over 100 ms, preserving ordinary timestamp rollover.
+        const uint16_t scan = good ? (uint16_t)(p[26] | (p[27] << 8)) : 0;
+        const uint16_t elapsed = (uint16_t)(scan - lastScan);
+        lastScan = scan;
+        if (!mask || mask != ids || elapsed > 1000) {
             rx = ry = 0;
         } else if (active == 1) {
             out[2] = (uint8_t)step(sx - x, rx, 3);

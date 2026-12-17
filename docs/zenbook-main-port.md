@@ -147,3 +147,13 @@ plus acquisition, begin, finish, release and combined failures. Four C++
 fixtures passed ASan/UBSan and five Python preflight tests passed. No
 physical adapter was touched. Next implement acknowledged MCU transport
 with bounded waits and cancellation before native firmware loading.
+
+### December 17 — end of overnight work
+Main-port ASUF1209 precision translation now resets motion and scroll baselines
+when scan time advances by more than 100 ms. This handles a lost lift and
+reused contact IDs. The threshold is experimental. Tests covered 16-bit
+rollover, click continuity and discarded pointer and scroll residuals.
+Both I2C fixtures passed ASan/UBSan and the x86_64 kext linked in WSL
+~/zenpad.oecpuP. No deployment or native validation. The earlier beta
+candidate does not include this change. Next capture native report timing
+and verify scrolling before tuning the gap or scaling factors.
