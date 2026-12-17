@@ -49,3 +49,36 @@ MT7925 diagnostic reads PCI capabilities and issues a USB status query.
 Battery decoding handles 64-bit unknown values. Backlight initialization
 uses the applicable firmware default if there is no current-level query.
 Radeon checks staged CPU pages only. No GPU commands were issued.
+
+## December 17 — Zenbook software display trial
+
+Branch zenbook-graphics-182588e merges upstream/main 182588e. The experimental
+AnathemaAccel services accept the existing virtual VGA device or, with
+anzenpipe=1, the exact Zenbook PCI identity 1002:150e, subsystem 1043:1df3,
+revision c4, class 038000. This enables software display service matching.
+It does not upload firmware, own a GPU queue or implement Metal. The shadow
+copy path validates the frame before touching the display, compares cached
+rows and writes changed 256-byte chunks. A 2880x1800 fixture checks a full
+20,736,000-byte copy, an unchanged frame, one changed pixel, pitch padding,
+partial surfaces, short mappings and operation without shadow memory.
+
+Run the portable checks from tools/m27/kext/AnathemaAccel on Linux.
+
+```sh
+set -e
+tmp=$(mktemp -d)
+for t in test_display_provider.cpp test_scanout.cpp; do
+    clang++ -std=c++17 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined "$t" -o "$tmp/test"
+    "$tmp/test"
+done
+```
+
+Run sh tools/m27/zenbook-check.sh from a copy of this checkout in macOS.
+Check hw.activecpu, hw.memsize, service presence and display details separately.
+A service match does not establish frame delivery. Look for anathema-dp
+transaction and scanout counters while opening or moving a window. Driver
+messages may be unavailable to a normal user. The Wi-Fi port list only
+reports published interfaces. MT7925 PCI detection does not establish network
+association. The 26C5056a trial uses a cached beta diagnostic Wi-Fi bundle
+and the early CPU registration driver. Do not use the main installer to
+reproduce the beta trial without verifying its kernel and asset versions.
