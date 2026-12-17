@@ -82,3 +82,56 @@ reports published interfaces. MT7925 PCI detection does not establish network
 association. The 26C5056a trial uses a cached beta diagnostic Wi-Fi bundle
 and the early CPU registration driver. Do not use the main installer to
 reproduce the beta trial without verifying its kernel and asset versions.
+
+## December 17 — VirtIO and input experiments
+
+The user confirmed the uncapped Seagate trial reached the desktop. Input
+remained jerky with no gestures. Active processor count, memory and native
+GPU execution have not been measured. No new Seagate writes in this session.
+
+The Windows QEMU runner accepts --video virtio-vga-gl, --video virtio-vga
+or --video VGA+virtio-gpu-gl with the same video string in the pin. Use
+--cpus 20 --zenbook-io for the Zenbook lab configuration. The latter uses
+PS/2 input, silent HDA and a late Applications/List view check. The default
+remains standard VGA with four virtual processors. Use
+python tools/m27/r273/virtio_display_report.py RUN_DIR to separate PCI
+enumeration, guest driver logs and command counts. A missing serial marker
+may be interleaved or lost. Counts include firmware. Neither QMP screenshots
+nor fence responses alone demonstrate 3D or Metal execution.
+
+All runs used 6144 MiB WHPX, QEMU 11.1, 20 vCPUs, disposable overlays and
+a 280 s final frame. Primary VirtIO VGA GL runs ended on the text console.
+- jyf7hylp baseline, no Anathema graphics match.
+- by3e693v anvirtpipe=1, graphics service with IONDRVFramebuffer.
+- 8t3vcuxc same flag with AnathemaFB, 1280x800 and 15 modes. The display
+  machine never logged the found_framebuffer callback or pipe initialization.
+- zo1mbeqd synthetic QEMU EDID experiment, no desktop improvement. Fixture
+  archived with the VM logs. No fake monitor block in the driver.
+In each primary run QEMU logged virgl 0 and no context submissions. Keep
+anvirtpipe disabled outside these tests. The new --virtio Metal probe option
+requires a macOS SDK build and a matching guest Metal provider.
+
+ASUF1209 testing uses anpadgesture=1 only on I2CC.ETPD at 0x15 with register 1
+and 52-byte maximum I2C input. Windows local HID parsing confirmed report 4
+with five contact slots and feature report 3 for input mode. The host tests
+cover pointer movement, click release, confidence, invalid reports and
+two-finger vertical scrolling. This translates into relative mouse reports.
+No pinch, swipe or native gesture stack. Cross-built in ~/zenpad.KCj9KZ.
+No native feature request or deployment yet.
+
+MT7925 firmware files from linux-firmware 15110556531b are in WSL
+~/mt7925-local.eTDBic only. check_mt7925_transfer.py verifies the pinned
+files and exercises six regions, 314 chunks, 1275712 bytes with an offline
+sink. No PCI firmware upload, association or radio operation was tested.
+
+The dual-adapter control ttlvrahj used the unchanged zen-all-wifi guest
+with standard VGA and a secondary virtio-gpu-gl-pci display controller.
+The standard VGA pipe initialized but no desktop was visible at 280 s.
+Two 640x480 VirtIO 2D setups, two control 0x103 errors 0x1203 and two
+fence replies were logged. These could be firmware traffic. No context
+submission, no VirGL feature enablement, no accelerated output verified.
+The 7na03dg_ non-GL VirtIO VGA run used the same collection as 8t3vcuxc
+and also ended on the text console. Neither test justifies replacing VGA.
+Next isolate why dm.found_framebuffer is missing with a sole VirtIO adapter.
+Use a timestamped trace to separate OVMF activity from macOS. The fallback
+registers follow https://github.com/qemu/qemu/blob/master/hw/display/virtio-vga.c.
