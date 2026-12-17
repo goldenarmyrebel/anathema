@@ -194,3 +194,18 @@ notification failure freezes the queue and requires resource retention.
 Still missing verified device queue ownership, GPU mappings, real doorbell
 and completion signal integration. Neither path exposes Metal yet.
 No physical deployment.
+
+### December 17 — secondary VirtIO guest checkpoint
+The C++ diagnostic queue passed diskless Windows QEMU qtest: the test
+client got both 4x4 colors and completed teardown. This exercises the
+queue implementation against the virtual device, not the macOS IOKit
+adapter, Radeon hardware, or Metal. On the interrupted dual-display
+macOS run, QEMU enumerated 1af4:1050 and the guest held anvirtcheck=1 and
+started the primary VGA display pipe. No zenvirt probe line or VirGL
+context submission was observed in the saved run. The report now
+distinguishes requested/no-probe, entry, and guest-reported readback and
+reset. Seven report tests passed; the saved run classified as
+requested_no_probe_observed. Before changing queue logic, verify
+publication of the secondary device and matching of the diagnostic
+personality in IOKit with a read-only check. No guest was booted anew
+and no physical disk was attached or modified.
