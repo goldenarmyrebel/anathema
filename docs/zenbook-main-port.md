@@ -135,3 +135,15 @@ and also ended on the text console. Neither test justifies replacing VGA.
 Next isolate why dm.found_framebuffer is missing with a sole VirtIO adapter.
 Use a timestamped trace to separate OVMF activity from macOS. The fallback
 registers follow https://github.com/qemu/qemu/blob/master/hw/display/virtio-vga.c.
+
+### December 17 — MT7925 patch ownership
+The startup wrapper in mt7925_download.h validates both images before
+acquiring the patch semaphore, skips an already installed patch, releases
+once on every acquired path and blocks RAM startup on release failure.
+It preserves the original transfer error if cleanup also fails. The older
+downloadDetailed API remains available for callers managing ownership.
+The pinned offline replay passed failure injection at 314 chunk boundaries
+plus acquisition, begin, finish, release and combined failures. Four C++
+fixtures passed ASan/UBSan and five Python preflight tests passed. No
+physical adapter was touched. Next implement acknowledged MCU transport
+with bounded waits and cancellation before native firmware loading.

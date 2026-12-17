@@ -50,40 +50,80 @@ inline bool validate(const Image &image, bool patch, unsigned &entry) {
 
 // The backend waits for each acknowledgement and owns the patch semaphore.
 // Stop at the first error. Never start partially transferred firmware.
-enum class DownloadStep { Complete, Validate, Begin, Scatter, FinishPatch, Start };
+enum class DownloadStep { Complete, Validate, Begin, Scatter, FinishPatch, Start, AcquirePatch, ReleasePatch };
 struct DownloadResult {
     DownloadStep step;
     bool patch;
     unsigned region, offset; // Offset within the region, in bytes.
 };
 
+enum class PatchAccess { Acquired, AlreadyInstalled, Unavailable };
+
+namespace detail {
+template<class MCU>
+DownloadResult transferImage(const Image &image, bool patchPhase, MCU &mcu) {
+    for (unsigned i = 0; i < image.count; ++i) {
+        const auto &r = image.regions[i];
+        if (!patchPhase && (r.flags & 64)) continue;
+        unsigned mode;
+        if (!downloadMode(patchPhase, r.flags, mode))
+            return {DownloadStep::Validate, patchPhase, i, 0};
+        if (!mcu.begin(patchPhase, r.target, r.length, mode))
+            return {DownloadStep::Begin, patchPhase, i, 0};
+        for (unsigned pos = 0; pos < r.length;) {
+            unsigned n = r.length - pos;
+            if (n > 4096) n = 4096;
+            if (!mcu.scatter(image.bytes + r.offset + pos, n))
+                return {DownloadStep::Scatter, patchPhase, i, pos};
+            pos += n;
+        }
+    }
+    if (patchPhase && !mcu.finishPatch()) return {DownloadStep::FinishPatch, true, 0, 0};
+    return {DownloadStep::Complete, patchPhase, 0, 0};
+}
+
+template<class MCU>
+DownloadResult runRam(const Image &ram, unsigned entry, MCU &mcu) {
+    auto result = transferImage(ram, false, mcu);
+    if (result.step != DownloadStep::Complete) return result;
+    if (!mcu.start(entry, entry != 0)) return {DownloadStep::Start, false, 0, 0};
+    return {DownloadStep::Complete, false, 0, 0};
+}
+
+} // namespace detail
+
 template<class MCU>
 DownloadResult downloadDetailed(const Image &patch, const Image &ram, MCU &mcu) {
     unsigned entry = 0;
     if (!validate(patch, true, entry)) return {DownloadStep::Validate, true, 0, 0};
     if (!validate(ram, false, entry)) return {DownloadStep::Validate, false, 0, 0};
-    for (unsigned phase = 0; phase < 2; ++phase) {
-        const auto &image = phase ? ram : patch;
-        for (unsigned i = 0; i < image.count; ++i) {
-            const auto &r = image.regions[i];
-            if (phase && (r.flags & 64)) continue;
-            unsigned mode;
-            if (!downloadMode(!phase, r.flags, mode))
-                return {DownloadStep::Validate, !phase, i, 0};
-            if (!mcu.begin(!phase, r.target, r.length, mode))
-                return {DownloadStep::Begin, !phase, i, 0};
-            for (unsigned pos = 0; pos < r.length;) {
-                unsigned n = r.length - pos;
-                if (n > 4096) n = 4096;
-                if (!mcu.scatter(image.bytes + r.offset + pos, n))
-                    return {DownloadStep::Scatter, !phase, i, pos};
-                pos += n;
-            }
-        }
-        if (!phase && !mcu.finishPatch()) return {DownloadStep::FinishPatch, true, 0, 0};
+    auto result = detail::transferImage(patch, true, mcu);
+    if (result.step != DownloadStep::Complete) return result;
+    return detail::runRam(ram, entry, mcu);
+}
+
+// The transport serializes startup and maps acknowledged semaphore replies.
+// A failed release blocks RAM startup. Keep the original failure as well.
+struct StartupResult {
+    DownloadResult transfer;
+    bool releaseFailed;
+};
+
+template<class MCU>
+StartupResult startup(const Image &patch, const Image &ram, MCU &mcu) {
+    unsigned entry = 0;
+    if (!validate(patch, true, entry)) return {{DownloadStep::Validate, true, 0, 0}, false};
+    if (!validate(ram, false, entry)) return {{DownloadStep::Validate, false, 0, 0}, false};
+    const auto access = mcu.acquirePatch();
+    if (access == PatchAccess::Acquired) {
+        auto result = detail::transferImage(patch, true, mcu);
+        const bool released = mcu.releasePatch();
+        if (result.step != DownloadStep::Complete) return {result, !released};
+        if (!released) return {{DownloadStep::ReleasePatch, true, 0, 0}, true};
+    } else if (access != PatchAccess::AlreadyInstalled) {
+        return {{DownloadStep::AcquirePatch, true, 0, 0}, false};
     }
-    if (!mcu.start(entry, entry != 0)) return {DownloadStep::Start, false, 0, 0};
-    return {DownloadStep::Complete, false, 0, 0};
+    return {detail::runRam(ram, entry, mcu), false};
 }
 
 template<class MCU>
