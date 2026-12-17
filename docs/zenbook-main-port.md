@@ -168,3 +168,29 @@ Run the same executable separately with --virtio in QEMU and without
 arguments on the Zenbook. Record the registry ID, PCI match and exit status.
 Exit 4 means the device selection failed before any GPU work. The software
 display path still needs a Metal provider on each target. No boot media changed.
+
+### Diskless VirtIO submission and native coherent ring
+Run from this checkout on Windows with QEMU installed.
+
+```powershell
+py -3 tools/m27/r273/virtio_gpu_qtest.py --qemu 'C:\Program Files\qemu\qemu-system-x86_64.exe' --gl
+```
+
+The qtest client drives a fixed QEMU PC slot 4 modern PCI layout with a
+halted CPU, no disks and no guest OS. Omit --gl for GET_DISPLAY_INFO only.
+Windows GL completed all 13 fenced requests including VirGL context,
+surface, clear, transfer and teardown. All 16 BGRA pixels changed from
+red to green across the eight-entry queue wrap. A separate run starting
+above 2^32 timed out on context creation. Keep small fences until isolated.
+WSL passed display info only. Its EGL render node was inaccessible.
+This confirms host VirGL functionality, without identifying the renderer
+or proving macOS submission. Next port the sequence to an owned guest
+control queue with discovered PCI capabilities and mapped DMA buffers.
+Recheck the same pixels in the guest before claiming a guest render path.
+
+Native radeon_aql_coherent_ring.h publishes the fixed packet to a serialized
+coherent queue. Six host C tests passed Clang 18 ASan and UBSan. Simulated
+notification failure freezes the queue and requires resource retention.
+Still missing verified device queue ownership, GPU mappings, real doorbell
+and completion signal integration. Neither path exposes Metal yet.
+No physical deployment.
