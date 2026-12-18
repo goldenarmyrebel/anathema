@@ -7,6 +7,7 @@
 #include <libkern/c++/OSIterator.h>
 #include "radeon_iokit_scratch_dma.h"
 #include "radeon_zenbook_id.h"
+#include "radeon_idle_ring.h"
 
 namespace anathema_radeon {
 
@@ -59,6 +60,12 @@ ScratchDmaResult IokitScratchDma::prepare_for_device(IOService *provider) {
     mapper_ = copy_published_device_mapper(*gpu);
     if (!mapper_) return ScratchDmaResult::NoDeviceMapper;
     return prepare(mapper_);
+}
+
+bool IokitScratchDma::stage_uninstalled_ring() {
+    return ready_ && prepared_ && !mapping_exposed_ && memory_ && command_ &&
+        stage_idle_ring(memory_->getBytesNoCopy(),memory_->getLength()) &&
+        command_->synchronize(kIODirectionOut)==kIOReturnSuccess;
 }
 
 bool IokitScratchDma::clear_unpublished() {
