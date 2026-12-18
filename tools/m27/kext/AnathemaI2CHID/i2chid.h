@@ -129,7 +129,15 @@ static inline uint8_t crs_i2c_address(const uint8_t *crs, size_t len) {
             size = 1 + (size_t)(tag & 7);
         }
         if (i + size > len || (tag >> 3) == 0x0f) break;
-        if (tag == 0x8e && size >= 18 && crs[i + 5] == 1) return (uint8_t)(le16(crs + i + 16) & 0x7f);
+        if (tag == 0x8e && size >= 6 && crs[i + 5] == 1) {
+            // ACPI I2cSerialBus: dw_init only supports 7-bit addressing.
+            // Never mask a 10-bit address into a different device on this bus.
+            if (size < 18 || (crs[i + 7] & 1)) return 0;
+            size_t data = le16(crs + i + 10);
+            if (data < 6 || data > size - 12) return 0;
+            uint16_t address = le16(crs + i + 16);
+            return address <= 0x7f ? (uint8_t)address : 0;
+        }
         i += size;
     }
     return 0;
@@ -186,4 +194,24 @@ static inline int crs_gpio_int(const uint8_t *crs, size_t len, uint16_t *pin, ui
         i += size;
     }
     return 0;
+}
+
+struct HIDDispatchTrace {
+    enum : unsigned { FirstAttempt = 1u, FirstSuccess = 2u };
+    unsigned seen = 0;
+
+    unsigned record(bool enabled, bool success) {
+        if (!enabled) return 0;
+        const unsigned now = FirstAttempt | (success ? FirstSuccess : 0u);
+        const unsigned fresh = now & ~seen;
+        seen |= now;
+        return fresh;
+    }
+};
+
+// UM5606WA ETPD on I2CC, GPIO 8. Leave the separate I2CA.TPL0
+// touchscreen and other HID devices on their usual interrupt paths.
+inline bool zenbook_poll_pad(unsigned flag, const char *bus, const char *child, unsigned address, unsigned reg) {
+    return flag == 1 && bus && child && address == 0x15 && reg == 1 &&
+           !__builtin_strcmp(bus, "I2CC") && !__builtin_strcmp(child, "ETPD");
 }
