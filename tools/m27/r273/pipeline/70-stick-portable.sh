@@ -423,6 +423,14 @@ if [ "${M27_MULTITOUCH:-0}" = 1 ]; then
   LAPTOP_KC+=(--keep-personality "com.apple.driver.AppleTopCaseDriverV2:Trackpad Intel MT2 Event Driver - TopCase - 835_832"
               --keep-personality "com.apple.driver.AppleTopCaseHIDEventDriver:DM - USB/SPI - Embedded")
 fi
+# M27_PADMOUSE=1 (needs M27_LAPTOP=1; use with anpadgesture=1, which the touchpad boot args already carry): the pad presents a
+# mouse-only report descriptor (anpadmouse=1), so Apple's HID event driver stops logging "report not present in digitizer
+# collection" for every mouse report (2,924 lines in 12 s on the first 2-core boot, which pushed the probe logs out of the buffer).
+# Off by default: it replaces the one pad path that is known to move the pointer, so check the pointer still moves.
+if [ "${M27_PADMOUSE:-0}" = 1 ]; then
+  [ "${M27_LAPTOP:-0}" = 1 ] || die "M27_PADMOUSE=1 needs M27_LAPTOP=1"
+  LAPTOP_ARGS="$LAPTOP_ARGS anpadmouse=1"
+fi
 # M27_TOUCHSCREEN=1 (needs M27_LAPTOP=1; experimental, never run on a laptop): the Zenbook's ELAN9008 touchscreen
 # (I2CA.TPL0) as a pointer where the finger is: tap clicks, drag drags, two fingers scroll. Only a boot-arg (ZenTouch.h).
 if [ "${M27_TOUCHSCREEN:-0}" = 1 ]; then

@@ -220,7 +220,14 @@ public:
     bool precision = false;
     IOInterruptEventSource *interrupt;      // none: polled
 
+    bool mouseOnly = false;                 // anpadmouse=1: kZenMouseDescriptor instead of the pad's own
     IOReturn newReportDescriptor(IOMemoryDescriptor **descriptor) const override {
+        if (mouseOnly) {
+            IOBufferMemoryDescriptor *m = IOBufferMemoryDescriptor::withBytes(kZenMouseDescriptor, sizeof(kZenMouseDescriptor), kIODirectionOut);
+            if (!m) return kIOReturnNoMemory;
+            *descriptor = m;
+            return kIOReturnSuccess;
+        }
         IOBufferMemoryDescriptor *d = IOBufferMemoryDescriptor::withCapacity(hid.report_desc_length, kIODirectionOut);
         if (!d) return kIOReturnNoMemory;
         if (!readRegister(controller, address, hid.report_desc_register, (uint8_t *)d->getBytesNoCopy(),
@@ -450,6 +457,11 @@ class AnathemaI2CHID : public IOService {
         }
         h->startUp();
         if (!h->init()) { h->release(); return; }
+        unsigned mouseArg = 0;
+        if (zenGesture && gesture == 1 && PE_parse_boot_argn("anpadmouse", &mouseArg, sizeof(mouseArg)) && mouseArg == 1) {
+            h->mouseOnly = true;
+            IOLog("AnathemaI2CHID: anpadmouse=1: the pad presents a mouse-only report descriptor\n");
+        }
         unsigned trace = 0;
         if (PE_parse_boot_argn("ani2ctrace", &trace, sizeof(trace)) && trace == 1) {
             h->traceID = child->getRegistryEntryID();

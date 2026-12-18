@@ -3,6 +3,21 @@
 #include <cstddef>
 #include "ZenPad.h"
 int main() {
+    {   // the mouse-only descriptor: one application collection, report id 1, 8 + 24 data bits = convert's 4 bytes after the id
+        const uint8_t *d = kZenMouseDescriptor; const size_t n = sizeof(kZenMouseDescriptor);
+        int depth = 0, bits = 0, size = 0, count = 0; bool ok = true;
+        for (size_t i = 0; i < n;) {
+            const unsigned b = d[i], len = (b & 3) == 3 ? 4 : b & 3;
+            if (i + 1 + len > n) { ok = false; break; }
+            const unsigned tag = b & 0xfc;
+            if (tag == 0xa0) ++depth; else if (tag == 0xc0) --depth;
+            else if (tag == 0x74) size = d[i + 1];
+            else if (tag == 0x94) count = d[i + 1];
+            else if (tag == 0x80) bits += size * count;
+            i += 1 + len;
+        }
+        assert(ok && depth == 0 && bits == 32 && d[6] == 0x85 && d[7] == 1);
+    }
     ZenPad pad;
     uint8_t p[50] = {4, 3, 100, 0, 100}, mouse[5]{};
     p[28] = 1;
