@@ -75,3 +75,13 @@ not fixed. Capabilities: power management at 50, PCIe at 64 (trained 16 GT/s x16
   (IVRS table present) enabled with tables that block the GPU; the first write to system memory answers that.
 - Next probe level: `anradeonprobe=3` adds the extended config space and, from BAR5, the three MMHUB framebuffer registers (VRAM
   base, top and offset: the UMA size). Read-only; maps BAR5 only.
+
+## Second native probe (6-core boot, `anradeonprobe=3`)
+BAR5 mapped (524,288 bytes) and answered. MMHUB FB_LOCATION_BASE 0x8000 and TOP 0x801f, in 16 MiB units: base 0x8000000000 (equals BAR0's
+address, so the register map and unit are right) and 0x20 units = **512 MiB of VRAM carve-out**, the BIOS UMA setting. FB_OFFSET 0x660
+means the carve-out sits at system physical 0x660000000. Extended config space: Secondary PCIe, ACS, ATS, PRI and PASID capabilities
+(0x270..0x2d0), nothing else; ATS/PRI/PASID are IOMMU-facing features, unused without a mapper.
+The third-party bring-up script needs `FB_SIZE >= 0x20000000`: 512 MiB passes with nothing to spare (its TMR would sit at 0x16000000,
+ends at 0x1e900000). Raise the UMA size in the BIOS if it offers one; it is untested at 512 MiB either way.
+Open for step 5: the upstream userspace tools (`phxctl`, `fwplan`, `mesboot`) link IOKit and CoreFoundation, and the SDK here has only
+Kernel.framework. They must be cross-built the way PR 323 builds its macOS bundle, or the firmware load must move into the kext.
