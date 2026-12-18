@@ -48,6 +48,12 @@ Linux mt76 driver, not yet read against this repository's code; check each file'
   order, host-tested) builds (38,544 bytes, no missing symbols against the 26C60 kernel and IOPCIFamily). Recipe: `M27_MT7925_BRINGUP=1`; boot-arg
   `anmt7925bringup=1` or `2`. Compile check only; it loads no firmware.
 
+- Step 3, the file part: `tools/m27/kext/AnathemaMT7925/mt7925_fwimage.h` parses the patch file (96-byte header, 64-byte sections, big endian) and the RAM file (data,
+  then the 40-byte region table, then the 36-byte trailer) into the `Region` lists that `AnathemaWiFi/mt7925_download.h` walks, and builds the payloads of the five
+  download commands (patch semaphore, init download with its PATCH_START or TARGET_ADDRESS_LEN choice, patch finish, firmware start), ported from Linux 6.18.67 (ISC).
+  `test_mt7925_fwimage.cpp` builds synthetic images, checks every offset, the NON_DL and entry-address rules, and that the parsed lists pass `validate()`; it also
+  runs truncated and altered headers under ASan/UBSan. Not run on the card, no real firmware file used (the pinned pair is not in the repository).
+
 ## Steps, each with a way to check it
 1. **Native read-only probe** (needs one boot): map BAR0, read the chip ID and revision, the ROM/firmware state, the
    WFDMA registers; no writes. Extends `AnathemaRadeonProbe`'s approach. Output: a log. This tells us whether the address
