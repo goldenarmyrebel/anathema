@@ -54,6 +54,11 @@ Linux mt76 driver, not yet read against this repository's code; check each file'
   `test_mt7925_fwimage.cpp` builds synthetic images, checks every offset, the NON_DL and entry-address rules, and that the parsed lists pass `validate()`; it also
   runs truncated and altered headers under ASan/UBSan. Not run on the card, no real firmware file used (the pinned pair is not in the repository).
 
+  `mt7925_fwmcu.h` is the adapter between `mt7925_download.h` and a transport (send a command, get the firmware's status): `test_mt7925_fwmcu.cpp` runs a fake card
+  through the whole download and checks the command order, the payloads, the 4096-byte chunks, and that a refused semaphore, a failed chunk, a failed patch finish, a failed
+  release or a refused start each stop where they should (the semaphore is always given back; RAM never starts after a failure). Still missing for step 3: the transport
+  on the real command ring, and a way to get the two files into the kext.
+
 ## Steps, each with a way to check it
 1. **Native read-only probe** (needs one boot): map BAR0, read the chip ID and revision, the ROM/firmware state, the
    WFDMA registers; no writes. Extends `AnathemaRadeonProbe`'s approach. Output: a log. This tells us whether the address
