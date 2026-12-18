@@ -5,6 +5,10 @@
 #include <IOKit/IOLib.h>
 #include <IOKit/pci/IOPCIDevice.h>
 #include <IOKit/graphics/IOAccelerator.h>
+#include "DisplayProvider.h"
+#if defined(ANATHEMA_VIRTIO_DIAGNOSTIC)
+#include "VirtioDiagnostic.h"
+#endif
 
 class AnathemaAccel : public IOAccelerator {
 	OSDeclareDefaultStructors(AnathemaAccel)
@@ -44,6 +48,7 @@ OSDefineMetaClassAndStructors(AnathemaAGDC, AppleGraphicsDeviceControl)
 
 bool AnathemaAGDC::start(IOService *provider)
 {
+	if (!allowDisplayProvider(provider)) return false;
 	bool ok = AppleGraphicsDeviceControl::start(provider);
 	IOLog("anathema-agdc: start on %s -> %d\n", provider->getName(), ok);
 	return ok;

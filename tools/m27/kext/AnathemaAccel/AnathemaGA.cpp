@@ -10,6 +10,8 @@
 #include <IOKit/IOWorkLoop.h>
 #include <IOKit/IOTimerEventSource.h>
 #include "RuntimeVT.h"
+#include "DisplayProvider.h"
+#include "Scanout.h"
 
 #define FAMILY_VT(sym, mangled) extern "C" const void *const sym[] asm(mangled);
 FAMILY_VT(vt_IOGraphicsAccelerator2, "__ZTV22IOGraphicsAccelerator2")
@@ -69,6 +71,7 @@ typedef bool (*start_fn)(void *, IOService *);
 
 static uintptr_t ga_start(void *self, uintptr_t provider, uintptr_t, uintptr_t, uintptr_t, uintptr_t)
 {
+	if (!allowDisplayProvider((IOService *)provider)) return false;
 	IOLog("anathema-ga: start on %s\n", ((IOService *)provider)->getName());
 	bool ok = ((start_fn)gaVT.family[2 + 184])(self, (IOService *)provider);
 	IOLog("anathema-ga: IOGraphicsAccelerator2::start -> %d, IOAccelIndex %s\n", ok,
@@ -332,6 +335,8 @@ static bool dp_mapVRAM(IOFramebuffer *fb)
 	if (fb->getCurrentDisplayMode(&mode, &depth) != kIOReturnSuccess ||
 	    fb->getPixelInformation(mode, depth, kIOFBSystemAperture, &info) != kIOReturnSuccess)
 		return false;
+	if (info.bitsPerPixel != 32 || !info.activeWidth || !info.activeHeight ||
+	    (uint64_t)info.activeWidth * 4 > info.bytesPerRow) return false;
 	if (info.activeWidth != gScanout.width || info.activeHeight != gScanout.height || info.bytesPerRow != gScanout.rowBytes) {
 		if (gScanout.vram) {
 			gScanout.vram->release();
@@ -356,7 +361,7 @@ static bool dp_mapVRAM(IOFramebuffer *fb)
 		      gScanout.height, gScanout.rowBytes, (unsigned)info.bitsPerPixel, gScanout.base,
 		      (unsigned long long)gScanout.vram->getLength());
 	}
-	return gScanout.base != nullptr;
+	return gScanout.base && (uint64_t)gScanout.rowBytes * gScanout.height <= gScanout.vram->getLength();
 }
 
 static uintptr_t dp_performTransaction(void *self, uintptr_t tx, uintptr_t, uintptr_t, uintptr_t, uintptr_t)
@@ -385,12 +390,6 @@ static uintptr_t dp_performTransaction(void *self, uintptr_t tx, uintptr_t, uint
 	IOMemoryMap *map = md->map();
 	if (!map)
 		return kIOReturnSuccess;
-	const uint8_t *src = (const uint8_t *)map->getVirtualAddress() + off;
-	uint64_t srcLen = map->getLength();
-	uint32_t rows = h < gScanout.height ? h : gScanout.height;
-	uint32_t cols = (w < gScanout.width ? w : gScanout.width) * gScanout.depthBytes;
-	if (cols > bpr)
-		cols = bpr;
 	// the shadow is the size of the scanout: allocate it once per mode
 	size_t shadowBytes = (size_t)gScanout.rowBytes * gScanout.height;
 	if (!gScanout.shadowMD || gScanout.shadowMD->getLength() != shadowBytes) {
@@ -404,33 +403,11 @@ static uintptr_t dp_performTransaction(void *self, uintptr_t tx, uintptr_t, uint
 		if (gScanout.shadowMD)
 			gScanout.shadow = (uint8_t *)gScanout.shadowMD->getBytesNoCopy();
 	}
-	uint8_t *sh = gScanout.shadow;
-	bool useShadow = sh && gScanout.shadowValid;
-	const uint32_t chunk = 256;
-	uint64_t t0 = 0, t1 = 0, wrote = 0;
+	uint64_t t0 = 0, t1 = 0;
 	clock_get_uptime(&t0);
-	for (uint32_t y = 0; y < rows; y++) {
-		if (off + (uint64_t)y * bpr + cols > srcLen)
-			break;
-		const uint8_t *s = src + (size_t)y * bpr;
-		uint8_t *d = gScanout.base + (size_t)y * gScanout.rowBytes;
-		uint8_t *r = sh ? sh + (size_t)y * gScanout.rowBytes : nullptr;
-		if (!r) {
-			memcpy(d, s, cols);
-			wrote += cols;
-			continue;
-		}
-		for (uint32_t x = 0; x < cols; x += chunk) {
-			uint32_t n = cols - x < chunk ? cols - x : chunk;
-			if (useShadow && memcmp(r + x, s + x, n) == 0)
-				continue;
-			memcpy(d + x, s + x, n);
-			memcpy(r + x, s + x, n);
-			wrote += n;
-		}
-	}
-	if (sh)
-		gScanout.shadowValid = true;
+	uint64_t wrote = presentRows(gScanout.base, gScanout.vram->getLength(), gScanout.rowBytes,
+	    gScanout.width, gScanout.height, gScanout.shadow, gScanout.shadowValid,
+	    (const uint8_t *)map->getVirtualAddress(), map->getLength(), off, bpr, w, h);
 	clock_get_uptime(&t1);
 	static uint64_t totalTicks, totalWrote, frames;
 	totalTicks += t1 - t0;

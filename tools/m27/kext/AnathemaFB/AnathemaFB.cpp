@@ -118,7 +118,14 @@ IOService *AnathemaFB::probe(IOService *provider, SInt32 *score)
 	hw.deviceID = pci->configRead16(kIOPCIConfigDeviceID);
 	pci->setMemoryEnable(true);
 	bool ok = false;
-	if (vendor == 0x1234 && hw.deviceID == 0x1111) {
+	// QEMU virtio-vga exposes the standard VGA compatibility registers
+	// in BAR2. Never probe the MMIO of a non-VGA virtio-gpu function.
+	unsigned virt = 0;
+	const bool virtVga = vendor == 0x1af4 && hw.deviceID == 0x1050 &&
+	    PE_parse_boot_argn("anvirtpipe", &virt, sizeof(virt)) && virt == 1 &&
+	    pci->configRead16(0x2c) == 0x1af4 && pci->configRead16(0x2e) == 0x1100 &&
+	    (pci->configRead32(8) >> 8) == 0x030000;
+	if ((vendor == 0x1234 && hw.deviceID == 0x1111) || virtVga) {
 		hw.kind = kFBBochs;
 		ok = bochsProbe(&hw);
 	} else if (vendor == 0x8086 && (hw.kind = intelKind(hw.deviceID)) != kFBNone) {
