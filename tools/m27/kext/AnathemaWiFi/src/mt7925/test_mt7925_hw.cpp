@@ -91,7 +91,7 @@ int main() {
       assert(m.get(0x2120) == MT_WFDMA_NEED_REINIT);                  // WFDMA_DUMMY_CR through the fixed map
       assert(m.get(0xd42b4) & MT7925_BIT(28));                        // UWFDMA0_GLO_CFG_EXT1 bit 28
       assert(irq == m.get(MT_WFDMA0_HOST_INT_ENA) && (irq & INT_MCU_CMD) && (irq & INT_RX_DONE_DATA) && (irq & INT_TX_DONE_FWDL));
-      assert(irq == (INT_TX_DONE_ALL | INT_RX_DONE_ALL | INT_MCU_CMD));
+      assert(irq == (INT_TX_DONE_ALL | INT_RX_DONE_DATA | INT_RX_DONE_WM | INT_MCU_CMD) && !(irq & INT_RX_DONE_WM2));
       assert(m.get(MT_MCU2HOST_SW_INT_ENA) & MT_MCU_CMD_WAKE_RX_PCIE);
       // the order that matters: the enable bits come after the config bits, and DMA starts before the interrupts
       size_t cfg = 0, en = 0, ie = 0, n = 0;

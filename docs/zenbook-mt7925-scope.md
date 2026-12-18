@@ -40,6 +40,10 @@ Linux mt76 driver, not yet read against this repository's code; check each file'
   with `test_mt7925_mcu.cpp` checking every offset. The command ring itself (queue 15 to the firmware, event ring) and the TLV
   payloads of the commands are not written. Not run on the card.
 
+- Step 2, the ring part: `src/mt7925/mt7925_rings.h` (queue numbers and sizes, the 16-byte descriptor, ring init, post, kick, TX reclaim and
+  RX receive; 32-bit addresses, so ring and buffer memory must be below 4 GiB) with `test_mt7925_rings.cpp`. Also fixed in `mt7925_hw.h`: the
+  MT7925's interrupt mask has no second firmware RX ring. Not run on the card.
+
 ## Steps, each with a way to check it
 1. **Native read-only probe** (needs one boot): map BAR0, read the chip ID and revision, the ROM/firmware state, the
    WFDMA registers; no writes. Extends `AnathemaRadeonProbe`'s approach. Output: a log. This tells us whether the address

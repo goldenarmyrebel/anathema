@@ -230,7 +230,9 @@ static inline uint32_t dmaEnable(Chip &c) {
     c.set(MT_WFDMA0_INT_RX_PRI, 0x0F00);
     c.set(MT_WFDMA0_INT_TX_PRI, 0x7F00);
     c.set(MT_WFDMA_DUMMY_CR, MT_WFDMA_NEED_REINIT);
-    const uint32_t irq = INT_TX_DONE_ALL | INT_RX_DONE_DATA | INT_RX_DONE_WM2 | INT_RX_DONE_WM | INT_MCU_CMD;
+    // the MT7925's own irq map has the data and the firmware (WM) rings only; no second WM ring (the mt7921-style
+    // INT_RX_DONE_WM2 is not enabled for it)
+    const uint32_t irq = INT_TX_DONE_ALL | INT_RX_DONE_DATA | INT_RX_DONE_WM | INT_MCU_CMD;
     c.wr(MT_WFDMA0_HOST_INT_ENA, irq);
     c.set(MT_MCU2HOST_SW_INT_ENA, MT_MCU_CMD_WAKE_RX_PCIE);
     return irq;
