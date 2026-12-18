@@ -6,6 +6,9 @@
 #include <IOKit/pci/IOPCIDevice.h>
 #include <IOKit/graphics/IOAccelerator.h>
 #include "DisplayProvider.h"
+#if defined(ANATHEMA_VIRTIO_DIAGNOSTIC)
+#include "VirtioDiagnostic.h"
+#endif
 
 class AnathemaAccel : public IOAccelerator {
 	OSDeclareDefaultStructors(AnathemaAccel)

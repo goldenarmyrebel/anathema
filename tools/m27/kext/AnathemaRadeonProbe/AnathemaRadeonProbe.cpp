@@ -57,6 +57,7 @@ bool AnathemaRadeonProbe::start(IOService *provider) {
     if (__atomic_exchange_n(&tried, 1u, __ATOMIC_RELAXED)) return false;
     using anathema_radeon::ScratchDmaResult;
     const auto result = scratch_.prepare_for_device(provider);
+    const bool staged = result == ScratchDmaResult::Ready && scratch_.stage_uninstalled_ring();
     const bool cleaned = scratch_.close(false, false); // never exposed a GPU VA
     if (!cleaned) {
         // Quarantine a single retained diagnostic instance until reboot.
@@ -65,7 +66,8 @@ bool AnathemaRadeonProbe::start(IOService *provider) {
         return false;
     }
     const char *status = "allocation-failed";
-    if (result == ScratchDmaResult::Ready) status = "mapping-and-cleanup-ok";
+    if (result == ScratchDmaResult::Ready)
+        status = staged ? "idle-ring-sync-and-cleanup-ok" : "idle-ring-stage-or-sync-failed";
     else if (result == ScratchDmaResult::NoDeviceMapper) status = "no-device-mapper";
     else if (result == ScratchDmaResult::WrongDevice) status = "wrong-device";
     else if (result == ScratchDmaResult::InvalidInput) status = "invalid-state";

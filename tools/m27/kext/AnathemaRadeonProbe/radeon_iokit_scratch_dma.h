@@ -29,6 +29,7 @@ public:
     IokitScratchDma(const IokitScratchDma &) = delete;
     IokitScratchDma &operator=(const IokitScratchDma &) = delete;
     ScratchDmaResult prepare_for_device(IOService *provider);
+    bool stage_uninstalled_ring();
     bool expose_mapping_plan(uint64_t private_aperture, uint64_t aperture_bytes,
                              uint64_t gpu_page, OwnedScratchPlan &plan);
     // Invoke only using proofs from the real hardware transport (GPU drained,

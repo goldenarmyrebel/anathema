@@ -8,7 +8,7 @@ from pathlib import Path
 import time
 
 
-def probe(gl, binary, bios):
+def probe(gl, binary, bios, guest=None):
     device = "virtio-gpu-gl-pci" if gl else "virtio-gpu-pci"
     args = [binary, "-bios", str(bios), "-accel", "tcg", "-nodefaults", "-machine", "pc",
             "-display", "egl-headless,gl=on" if gl else "none",
@@ -39,6 +39,27 @@ def probe(gl, binary, bios):
                 raise RuntimeError("unexpected PCI layout")
             pci(0x20, 0xe0000000)
             pci(4, 6)
+            if guest:
+                with subprocess.Popen([guest], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                      text=True) as driver:
+                    try:
+                        for line in driver.stdout:
+                            vm.stdin.write(line)
+                            vm.stdin.flush()
+                            reply = vm.stdout.readline()
+                            if not reply:
+                                raise RuntimeError("QEMU stopped")
+                            driver.stdin.write(reply)
+                            driver.stdin.flush()
+                        if driver.wait(timeout=3):
+                            raise RuntimeError(f"guest queue failed at {driver.returncode}")
+                        if cmd("readw 0x1000a2") != 13 or cmd("readl 0x100400") != 0xff00ff00:
+                            raise RuntimeError("missing queue or final pixel evidence")
+                        print("Guest queue verified red and green pixels and teardown")
+                    finally:
+                        if driver.poll() is None:
+                            driver.kill()
+                return
             reg(20, 0, "b")
             reg(20, 3, "b")
             reg(0, 0)
@@ -121,10 +142,11 @@ def probe(gl, binary, bios):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--gl", action="store_true")
+    parser.add_argument("--guest", help="compiled test_virtio_guest executable")
     parser.add_argument("--qemu", default="qemu-system-x86_64")
     options = parser.parse_args()
     with tempfile.TemporaryDirectory() as directory:
         # Let virtual fence timers advance without running firmware or an OS.
         bios = Path(directory) / "halt.bin"
         bios.write_bytes(bytes(65520) + bytes.fromhex("fa f4 eb fd") + bytes(12))
-        probe(options.gl, options.qemu, bios)
+        probe(options.gl or bool(options.guest), options.qemu, bios, options.guest)
