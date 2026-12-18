@@ -428,3 +428,10 @@ four byte strings are a problem they can be replaced by ones read from a real Ma
 `PhxNativeABI.h` follows layouts of Cobalt64's Navi48NativeABI.h (BSD-3-Clause, (c) 2026 the Navi48 project) and values of the
 amdgpu drm header (MIT). Changes: an opt-in boot-arg gate, the bundle identifier and the build script. The same repository's
 `PhxAccel` and `NVMTLDriver` are PolyForm Noncommercial and are not used.
+
+## Linux mt76, MT7925 (connac3) hardware layer
+
+`tools/m27/kext/AnathemaWiFi/src/mt7925/mt7925_hw.h` is ported from the same **Linux v6.18.67** tree (commit 18432203ad73,
+ISC): `mt7925/pci.c` (the BAR0 address map and the L1/L2 remap), `mt7925/regs.h` and `mt792x_regs.h` (registers), and
+`mt792x_dma.c` (WFSYS reset, DMA prefetch, disable and enable). Copyright (C) 2023 MediaTek Inc. The ISC notice is in the file.
+It is not run on the card; the host test drives it against a register model.

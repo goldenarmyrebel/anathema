@@ -31,6 +31,10 @@ Linux mt76 driver, not yet read against this repository's code; check each file'
   `anmt7925probe=1|2`). Host test passes under ASan/UBSan and the kext links against the 26C60 kernel and IOPCIFamily; it has not run
   on the card. In the portable recipe: `M27_LAPTOP=1 M27_ZENBOOK_PROBES=1`.
 
+- Step 2 code is written: `src/mt7925/mt7925_hw.h` (BAR0 address map and remap, WFSYS reset, DMA disable and enable, ported from Linux
+  6.18.67 under ISC) with `test_mt7925_hw.cpp`, which runs it on a register model under ASan/UBSan and checks the write order,
+  the 50 ms and 500 ms waits and the timeouts. Ring descriptors and the queue memory are not written yet. Not run on the card.
+
 ## Steps, each with a way to check it
 1. **Native read-only probe** (needs one boot): map BAR0, read the chip ID and revision, the ROM/firmware state, the
    WFDMA registers; no writes. Extends `AnathemaRadeonProbe`'s approach. Output: a log. This tells us whether the address
