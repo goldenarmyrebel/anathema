@@ -420,3 +420,11 @@ are those it gives (a Magic Trackpad 2's, whose meaning we do not know), and the
 after byte 8 and a long vendor report in the descriptor is the same. No source was copied; the finger packing is written out
 from the layout (also in Linux's hid-magicmouse.c), and the descriptor, state machine, scaling and tests are our own. If those
 four byte strings are a problem they can be replaced by ones read from a real Magic Trackpad 2.
+
+## Strix Point core driver (AnathemaRadeon)
+
+`tools/m27/kext/AnathemaRadeon/` is `kernel/PhxBringup` and `common/include` from https://github.com/Shrewdzl/strix-point-radeon-macos
+(commit e1eabe5), used under its MIT option: Copyright (c) 2026 luuumi-dev and the nullarc contributors, text in `LICENSE.MIT`.
+`PhxNativeABI.h` follows layouts of Cobalt64's Navi48NativeABI.h (BSD-3-Clause, (c) 2026 the Navi48 project) and values of the
+amdgpu drm header (MIT). Changes: an opt-in boot-arg gate, the bundle identifier and the build script. The same repository's
+`PhxAccel` and `NVMTLDriver` are PolyForm Noncommercial and are not used.

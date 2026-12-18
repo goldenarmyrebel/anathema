@@ -391,6 +391,14 @@ if [ "${M27_ZENBOOK_PROBES:-0}" = 1 ]; then
   LAPTOP_ROOTS="$LAPTOP_ROOTS net.summyt.anathema.radeonprobe net.summyt.anathema.mt7925probe"
   LAPTOP_ARGS="$LAPTOP_ARGS anradeonprobe=1 anmt7925probe=2"
 fi
+# M27_RADEON=1 (needs M27_LAPTOP=1; experimental, never run on a laptop): the Strix Point core driver (kext/AnathemaRadeon, class
+# PhxBringup, MIT) goes into the collection but stays inert: it does nothing, not even map a BAR, unless the boot-arg anradeon=1
+# is added by hand. Add it only after AnathemaRadeonProbe's log has been read. It brings no firmware and no userspace tools.
+if [ "${M27_RADEON:-0}" = 1 ]; then
+  [ "${M27_LAPTOP:-0}" = 1 ] || die "M27_RADEON=1 needs M27_LAPTOP=1 (it is built the way the laptop drivers are)"
+  log "AnathemaRadeon ($KEXT_BUILD build)"; kext_build AnathemaRadeon
+  LAPTOP_ROOTS="$LAPTOP_ROOTS net.summyt.anathema.radeon"
+fi
 # M27_MULTITOUCH=1 (needs M27_LAPTOP=1; experimental, off by default, never run on a Mac or a laptop): Apple's own
 # multitouch stack for the Zenbook's I2C touchpad (ASUF1209), so that macOS makes the gestures: AppleMultitouchDriver
 # and AppleTopCase's HID event driver and V2 personalities, from the 27.3 KDK, x86_64. AnathemaI2CHID presents the pad to
