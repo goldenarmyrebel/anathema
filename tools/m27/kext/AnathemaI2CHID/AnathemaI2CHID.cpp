@@ -4,7 +4,7 @@
 //   AnathemaI2CDevice  an IOHIDDevice for each HID device the firmware declares on that bus
 // A device whose _CRS names an I/O APIC interrupt is read when it raises it. One with a GPIO interrupt (GpioInt) is
 // read when the pin asks, if a driver for its GPIO controller publishes an interrupt controller (AnathemaAMDGPIO);
-// Otherwise poll every 8 ms, or 4 ms for the opt-in ASUF1209 precision path.
+// else it is polled every 8 ms, every 4 ms while reports come (PollPace) and on the opt-in ASUF1209 precision path.
 #include <IOKit/IOService.h>
 #include <IOKit/IOWorkLoop.h>
 #include <IOKit/IOTimerEventSource.h>
@@ -20,7 +20,7 @@
 #include "i2chid.h"
 #include "ZenPad.h"
 
-enum { kPollMs = 8, kMaxDevices = 4, kMaxInput = 1024 };
+enum { kMaxDevices = 4, kMaxInput = 1024 };
 
 static OSObject *evaluate(IORegistryEntry *e, const char *name, OSObject **args = nullptr, IOItemCount count = 0) {
     if (!e || !e->metaCast("IOACPIPlatformDevice")) return nullptr;
@@ -79,6 +79,7 @@ public:
     uint8_t buffer[kMaxInput];
     uint64_t traceID = 0;
     HIDDispatchTrace dispatchTrace;
+    InputStats stats;
     ZenPad pad;
     bool precision = false;
     IOInterruptEventSource *interrupt;      // none: polled
@@ -121,20 +122,31 @@ public:
         precision = transfer(controller, address, cmd, sizeof(cmd), nullptr, 0);
         IOLog("AnathemaI2CHID: ASUF1209 precision request accepted=%u\n", (unsigned)precision);
     }
-    void poll() {
+    // one input read; false when the device had nothing. inTick: how many reads this tick has made, with this one
+    bool poll(unsigned inTick = 1) {
         size_t max = hid.max_input_length < kMaxInput ? hid.max_input_length : kMaxInput;
-        if (!transfer(controller, address, nullptr, 0, buffer, max)) return;
+        if (!transfer(controller, address, nullptr, 0, buffer, max)) return false;
         size_t n = hid_input(buffer, max);
-        if (!n) return;
+        if (!n) return false;
+        if (traceID) {
+            uint64_t ns;
+            absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
+            if (stats.record(ns / 1000, inTick)) {
+                IOLog("AnathemaI2CHID: trace id=%llx %u reports while moving: %llu us apart, longest gap %u us, "
+                      "%u over 20 ms, at most %u in a tick\n", (unsigned long long)traceID, stats.reports,
+                      (unsigned long long)(stats.moving / stats.reports), stats.longest, stats.late, stats.burst);
+                stats.clear();
+            }
+        }
         uint8_t mouse[5];
         uint8_t *report = buffer + 2;
         if (precision && report[0] == 4) {
-            if (!pad.convert(report, n, mouse)) return;
+            if (!pad.convert(report, n, mouse)) return true;
             report = mouse;
             n = sizeof(mouse);
         }
         IOBufferMemoryDescriptor *d = IOBufferMemoryDescriptor::withBytes(report, n, kIODirectionOut);
-        if (!d) return;
+        if (!d) return true;
         // The return status describes this call, not a delivered input event.
         const IOReturn result = handleReport(d, kIOHIDReportTypeInput, 0);
         const unsigned events = dispatchTrace.record(traceID != 0, result == kIOReturnSuccess);
@@ -145,6 +157,7 @@ public:
             IOLog("AnathemaI2CHID: trace id=%llx first handleReport returned success\n",
                   (unsigned long long)traceID);
         d->release();
+        return true;
     }
 };
 OSDefineMetaClassAndStructors(AnathemaI2CDevice, IOHIDDevice)
@@ -160,6 +173,8 @@ class AnathemaI2CHID : public IOService {
     AnathemaI2CDevice *devices[kMaxDevices];
     int count;
     bool polled, asleep;
+    PollPace pace;
+    uint64_t due;                   // when the poll timer was to fire, in absolute time
     IOPCIDevice *pci;
     IORegistryEntry *node;          // the controller in the ACPI plane
 
@@ -466,12 +481,21 @@ class AnathemaI2CHID : public IOService {
 
     void poll() {
         if (asleep) return;         // setPowerState starts the timer again
-        unsigned interval = kPollMs;
+        bool input = false, precision = false;
         for (int i = 0; i < count; i++) if (!devices[i]->interrupt) {
-            devices[i]->poll();
-            if (devices[i]->precision) interval = 4;
+            unsigned n = 0;
+            while (n < PollPace::kReports && devices[i]->poll(n + 1)) n++;
+            if (n) input = true;
+            if (devices[i]->precision) precision = true;
         }
-        timer->setTimeoutMS(interval);
+        unsigned ms = pace.next(input);
+        startTimer(precision ? (unsigned)PollPace::kActiveMs : ms);
+    }
+    void startTimer(unsigned ms) {
+        uint64_t period;
+        nanoseconds_to_absolutetime(ms * 1000000ull, &period);
+        due = next_tick(due, mach_absolute_time(), period);
+        timer->wakeAtTime(*(AbsoluteTime *)&due);
     }
     // on the work loop's thread; a device with more to say keeps the line up and this runs again
     static void raised(OSObject *owner, IOInterruptEventSource *source, int) {
@@ -505,7 +529,7 @@ public:
         if (polled) {
             timer = IOTimerEventSource::timerEventSource(this, fired);
             if (!timer || loop->addEventSource(timer) != kIOReturnSuccess) return false;
-            timer->setTimeoutMS(kPollMs);
+            startTimer(PollPace::kIdleMs);
         }
         static IOPMPowerState states[2] = {
             {kIOPMPowerStateVersion1, 0, 0, 0},
@@ -539,7 +563,7 @@ public:
         }
         asleep = false;
         for (int i = 0; i < count; i++) if (devices[i]->interrupt) devices[i]->interrupt->enable();
-        if (timer) timer->setTimeoutMS(kPollMs);
+        if (timer) startTimer(PollPace::kIdleMs);
         IOLog("AnathemaI2CHID: wake: controller %s, %d device%s set up again\n",
               mmioRead(&c, DW_COMP_TYPE) == DW_MAGIC ? "back" : "NOT back", count, count == 1 ? "" : "s");
         return IOPMAckImplied;

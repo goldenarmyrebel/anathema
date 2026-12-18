@@ -215,3 +215,44 @@ inline bool zenbook_poll_pad(unsigned flag, const char *bus, const char *child, 
     return flag == 1 && bus && child && address == 0x15 && reg == 1 &&
            !__builtin_strcmp(bus, "I2CC") && !__builtin_strcmp(child, "ETPD");
 }
+
+/* How often a device without an interrupt is read, in ms. It may make reports faster than we read them, and keeps
+ * those we are late for: one read per tick then runs ever further behind the finger. So each tick reads until the
+ * device has nothing more (at most kReports, a broken one could answer for ever), and ticks come faster for a while
+ * after a report. */
+struct PollPace {
+    enum : unsigned { kIdleMs = 8, kActiveMs = 4, kHold = 12, kReports = 4 };
+    unsigned active = 0;
+
+    unsigned next(bool input) {
+        if (input) active = kHold;
+        else if (active) active--;
+        return active ? kActiveMs : kIdleMs;
+    }
+};
+
+/* The next tick, counted from when this one was due and not from when its reads ended, so that their time does not
+ * add to the period. A tick that is more than half a period late does not try to catch up. Any unit of time. */
+static inline uint64_t next_tick(uint64_t due, uint64_t now, uint64_t period) {
+    uint64_t next = due + period;
+    return next < now + period / 2 ? now + period / 2 : next > now + period ? now + period : next;
+}
+
+/* For the log (ani2ctrace=1): how evenly a moving finger's reports come. A pause over 100 ms is a finger lifted. */
+struct InputStats {
+    enum : unsigned { kReports = 256, kPauseUs = 100000 };
+    uint64_t last = 0, moving = 0;
+    unsigned reports = 0, longest = 0, late = 0, burst = 0;
+
+    bool record(uint64_t us, unsigned inTick) {     /* true: log the numbers, then clear() */
+        uint64_t gap = last ? us - last : 0;
+        last = us;
+        if (inTick > burst) burst = inTick;
+        if (!gap || gap > kPauseUs) return false;
+        moving += gap;
+        if (gap > longest) longest = (unsigned)gap;
+        if (gap > 20000) late++;
+        return ++reports >= kReports;
+    }
+    void clear() { moving = 0; reports = longest = late = burst = 0; }
+};
