@@ -391,6 +391,14 @@ if [ "${M27_ZENBOOK_PROBES:-0}" = 1 ]; then
   LAPTOP_ROOTS="$LAPTOP_ROOTS net.summyt.anathema.radeonprobe net.summyt.anathema.mt7925probe"
   LAPTOP_ARGS="$LAPTOP_ARGS anradeonprobe=1 anmt7925probe=2"
 fi
+# M27_MT7925_BRINGUP=1 (needs M27_LAPTOP=1; experimental, never run on a card): kext/AnathemaMT7925 goes into the collection but is
+# inert unless the boot-arg anmt7925bringup=1 (firmware/driver own, chip id, WFSYS reset) or =2 (also five DMA rings, engine on, then
+# off and freed) is added by hand, after AnathemaMT7925Probe's log has been read. It loads no firmware and joins no network.
+if [ "${M27_MT7925_BRINGUP:-0}" = 1 ]; then
+  [ "${M27_LAPTOP:-0}" = 1 ] || die "M27_MT7925_BRINGUP=1 needs M27_LAPTOP=1"
+  log "AnathemaMT7925 ($KEXT_BUILD build)"; kext_build AnathemaMT7925
+  LAPTOP_ROOTS="$LAPTOP_ROOTS net.summyt.anathema.mt7925"
+fi
 # M27_RADEON=1 (needs M27_LAPTOP=1; experimental, never run on a laptop): the Strix Point core driver (kext/AnathemaRadeon, class
 # PhxBringup, MIT) goes into the collection but stays inert: it does nothing, not even map a BAR, unless the boot-arg anradeon=1
 # is added by hand. Add it only after AnathemaRadeonProbe's log has been read. It brings no firmware and no userspace tools.
