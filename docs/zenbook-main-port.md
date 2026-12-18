@@ -119,6 +119,14 @@ two-finger vertical scrolling. This translates into relative mouse reports.
 No pinch, swipe or native gesture stack. Cross-built in ~/zenpad.KCj9KZ.
 No native feature request or deployment yet.
 
+anpadgesture=2 (new, host-tested and cross-built only): the same pad, but its up to five
+contacts go to Apple's own multitouch stack as an Apple "Trackpad Intel MT2"
+(AnathemaPadDevice, ZenTrackpad.h), for two-finger scroll and zoom, rotate, smart
+zoom, three- and four-finger swipes, five-finger pinch, tap, drag and secondary
+click. The image needs M27_LAPTOP=1 M27_MULTITOUCH=1 (70-stick-portable.sh). On the
+first boot read the log lines "AnathemaI2CHID: trackpad: host get/set report ...":
+they say what Apple's driver asked for. anpadpoll=1 is still needed as before.
+
 MT7925 firmware files from linux-firmware 15110556531b are in WSL
 ~/mt7925-local.eTDBic only. check_mt7925_transfer.py verifies the pinned
 files and exercises six regions, 314 chunks, 1275712 bytes with an offline

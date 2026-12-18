@@ -211,9 +211,16 @@ struct HIDDispatchTrace {
 
 // UM5606WA ETPD on I2CC, GPIO 8. Leave the separate I2CA.TPL0
 // touchscreen and other HID devices on their usual interrupt paths.
-inline bool zenbook_poll_pad(unsigned flag, const char *bus, const char *child, unsigned address, unsigned reg) {
-    return flag == 1 && bus && child && address == 0x15 && reg == 1 &&
+inline bool zenbook_pad(unsigned flag, unsigned want, const char *bus, const char *child, unsigned address, unsigned reg) {
+    return flag == want && bus && child && address == 0x15 && reg == 1 &&
            !__builtin_strcmp(bus, "I2CC") && !__builtin_strcmp(child, "ETPD");
+}
+inline bool zenbook_poll_pad(unsigned flag, const char *bus, const char *child, unsigned address, unsigned reg) {
+    return zenbook_pad(flag, 1, bus, child, address, reg);
+}
+// anpadgesture=2: the same pad, its fingers given to Apple's multitouch stack (ZenTrackpad.h)
+inline bool zenbook_mt_pad(unsigned flag, const char *bus, const char *child, unsigned address, unsigned reg) {
+    return zenbook_pad(flag, 2, bus, child, address, reg);
 }
 
 /* How often a device without an interrupt is read, in ms. It may make reports faster than we read them, and keeps

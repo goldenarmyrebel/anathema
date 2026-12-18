@@ -90,6 +90,20 @@ the fixed power button, embedded controller queries, GPIO-signalled ACPI events 
   `_CRS` is interrupt driven. One with a GPIO interrupt (`GpioInt`) is interrupt driven when a driver has taken its GPIO
   controller (`AnathemaAMDGPIO`), else polled. A PCI controller's ACPI node is found by its `_ADR` below the PCI root:
   our platform driver publishes no `acpi-path`. Precision touchpads stay in mouse mode.
+  **Multi-finger gestures (`anpadgesture=2`, ASUF1209 only, not run on anything):** the pad goes into precision mode and
+  `AnathemaI2CHID` publishes a second device, `AnathemaPadDevice`, that looks like an Apple trackpad (vendor 0x5ac,
+  product 0x340, "Trackpad Intel MT2", a mouse for its primary usage) and gives it the fingers of precision report 4
+  (up to five) as the frames of a Magic Trackpad 2 (`ZenTrackpad.h`). Apple's own `AppleMultitouchDriver`, `AppleTopCase`
+  and `MultitouchSupport` (all in 27.3, x86_64) then make the gestures. The report layout, the feature reports Apple's driver
+  reads and what it matches were read from its x86_64 code in the 26C60 KDK (`AppleMultitouchTrackpadHIDEventDriver::
+  handleInterruptReport`, `AppleMultitouchDevice::_cacheDeviceProperties`). Host tests cover the frames
+  (`test_zentrackpad.cpp`); the device is only compiled. Unknown until a boot: whether Apple's driver accepts it (the
+  device logs every report the host asks for, 64 at most, as "trackpad: host get/set report"), the axis directions, the
+  units and the contents of reports D0, A1, D3 and 7F (a Magic Trackpad 2's, whose meaning is not known). Image recipe:
+  `M27_LAPTOP=1 M27_MULTITOUCH=1` in `70-stick-portable.sh` adds Apple's kexts (and the boot-arg) and keeps one of the 185
+  personalities of `AppleTopCaseDriverV2`; the plist grows by 49 KB of its 512 KB. The macOS `70-stick.sh` and
+  `anathema-setup` do not have it. Without the option, or if the device does not start, the pad is the mouse of
+  `anpadgesture=1` (pointer, click, two-finger scroll).
 - `AnathemaAMDGPIO`: OpenBSD's `amdgpio(4)` for the GPIO controller of AMD's FCH (`AMDI0030`, `AMD0030`), as an
   `IOInterruptController`: on Ryzen laptops the touchpad's interrupt is a `GpioInt` on it. A client names the
   controller (`InterruptControllerName`) and `{ pin, GpioInt flags }` in its `IOInterruptControllers` and

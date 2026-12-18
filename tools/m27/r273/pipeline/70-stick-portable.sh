@@ -381,11 +381,27 @@ if [ "${M27_LAPTOP:-0}" = 1 ]; then
   for k in AnathemaPS2 AnathemaPlatform AnathemaI2CHID AnathemaAMDGPIO; do log "$k ($KEXT_BUILD build)"; kext_build $k; done
   LAPTOP_ROOTS="net.summyt.anathema.ps2 net.summyt.anathema.platform net.summyt.anathema.i2chid net.summyt.anathema.amdgpio"; LAPTOP_ARGS=" anacpi_events=1"
 fi
+# M27_MULTITOUCH=1 (needs M27_LAPTOP=1; experimental, off by default, never run on a Mac or a laptop): Apple's own
+# multitouch stack for the Zenbook's I2C touchpad (ASUF1209), so that macOS makes the gestures: AppleMultitouchDriver
+# and AppleTopCase's HID event driver and V2 personalities, from the 27.3 KDK, x86_64. AnathemaI2CHID presents the pad to
+# them as an Apple trackpad when the boot-arg anpadgesture=2 is set (this adds it; the polling override anpadpoll=1 is
+# still the caller's). The collection reserves 512 KB of plist and AppleTopCaseDriverV2 alone has 185 personalities,
+# 1.5 MB: only the Intel MT2 trackpad (Apple 0x5ac, product 832: what AnathemaI2CHID presents) stays of them, and of the
+# 12 of AppleTopCaseHIDEventDriver one that matches nothing here (its trackpad one is 24 KB). anpadmtid=<id> takes
+# another product ID only where a personality for it was kept, so it needs the list here to be changed.
+LAPTOP_KC=()
+if [ "${M27_MULTITOUCH:-0}" = 1 ]; then
+  [ "${M27_LAPTOP:-0}" = 1 ] || die "M27_MULTITOUCH=1 needs M27_LAPTOP=1 (AnathemaI2CHID makes the trackpad it feeds)"
+  LAPTOP_ROOTS="$LAPTOP_ROOTS com.apple.driver.AppleMultitouchDriver com.apple.driver.AppleTopCaseHIDEventDriver com.apple.driver.AppleTopCaseDriverV2"
+  LAPTOP_ARGS="$LAPTOP_ARGS anpadgesture=2"
+  LAPTOP_KC+=(--keep-personality "com.apple.driver.AppleTopCaseDriverV2:Trackpad Intel MT2 Event Driver - TopCase - 835_832"
+              --keep-personality "com.apple.driver.AppleTopCaseHIDEventDriver:DM - USB/SPI - Embedded")
+fi
 
 # ---- 4. kext collection (+ the IONDRV timing patch)
 log "kcbuild (a few minutes)"
 O=$S/ext_ovr
-python3 "$REPO/tools/kcbuild.py" --kernel "$KDK273/Kernels/kernel" \
+python3 "$REPO/tools/kcbuild.py" --kernel "$KDK273/Kernels/kernel" ${LAPTOP_KC[@]+"${LAPTOP_KC[@]}"} \
   --ext "$S/ext_ana" --ext "$KDK273/Extensions" \
   --override com.apple.iokit.CoreAnalyticsFamily="$O/CoreAnalyticsFamily.kext" \
   --override com.apple.iokit.IOGraphicsFamily="$O/IOGraphicsFamily.kext" \

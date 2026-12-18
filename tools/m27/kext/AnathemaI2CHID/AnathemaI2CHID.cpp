@@ -19,6 +19,7 @@
 #include <pexpert/pexpert.h>
 #include "i2chid.h"
 #include "ZenPad.h"
+#include "ZenTrackpad.h"
 
 enum { kMaxDevices = 4, kMaxInput = 1024 };
 
@@ -67,6 +68,97 @@ static bool readRegister(Controller *c, uint8_t address, uint16_t reg, uint8_t *
     return transfer(c, address, w, 2, out, n);
 }
 
+// ---------------------------------------------------------------- the ASUF1209 as an Apple trackpad
+
+/* With anpadgesture=2 (and the pad in precision mode) the fingers go to Apple's own multitouch stack, which makes the
+ * gestures, as the frames of an Apple trackpad (ZenTrackpad.h: what that is, and what is not known). This device is
+ * what that stack matches: Apple's vendor and a product ID of AppleTopCaseDriverV2 (anpadmtid=<id> picks another), a
+ * mouse for a primary usage, a descriptor with a long vendor report, and the feature reports Apple's driver reads. It
+ * does not read the bus: AnathemaI2CDevice reads the pad and hands every precision report to feed(). */
+class AnathemaPadDevice : public IOHIDDevice {
+    OSDeclareDefaultStructors(AnathemaPadDevice)
+public:
+    ZenTrackpad mt;
+    uint16_t product = ZenTrackpad::kProduct;
+    uint32_t location = 0;
+    volatile uint8_t asked = 0;         // what feature report 1 was last asked about
+    unsigned seen = 0, sent = 0;        // reports the host asked for (logged, at most kLogged), frames we gave it
+    enum { kLogged = 64 };
+
+    IOReturn newReportDescriptor(IOMemoryDescriptor **descriptor) const override {
+        IOBufferMemoryDescriptor *d = IOBufferMemoryDescriptor::withBytes(ZenTrackpad::kDescriptor,
+            sizeof(ZenTrackpad::kDescriptor), kIODirectionOut);
+        if (!d) return kIOReturnNoMemory;
+        *descriptor = d;
+        return kIOReturnSuccess;
+    }
+    OSString *newTransportString() const override { return OSString::withCString("I2C"); }
+    OSString *newManufacturerString() const override { return OSString::withCString("Apple Inc."); }
+    OSString *newProductString() const override { return OSString::withCString("Trackpad"); }
+    OSString *newSerialNumberString() const override { return OSString::withCString("Anathema ASUF1209"); }
+    OSNumber *newVendorIDNumber() const override { return OSNumber::withNumber(ZenTrackpad::kVendor, 32); }
+    OSNumber *newProductIDNumber() const override { return OSNumber::withNumber(product, 32); }
+    OSNumber *newVersionNumber() const override { return OSNumber::withNumber(0x100, 32); }
+    OSNumber *newLocationIDNumber() const override { return OSNumber::withNumber(location, 32); }
+    OSNumber *newPrimaryUsagePageNumber() const override { return OSNumber::withNumber(kHIDPage_GenericDesktop, 32); }
+    OSNumber *newPrimaryUsageNumber() const override { return OSNumber::withNumber(kHIDUsage_GD_Mouse, 32); }
+
+    void note(const char *what, unsigned id, IOHIDReportType type, size_t length, unsigned first, IOReturn result) {
+        if (seen >= kLogged) return;
+        if (++seen == kLogged) IOLog("AnathemaI2CHID: trackpad: no more host report requests are logged\n");
+        IOLog("AnathemaI2CHID: trackpad: host %s report %02x (type %u, %u bytes, first byte %02x): %x\n", what, id,
+              (unsigned)type, (unsigned)length, first, (unsigned)result);
+    }
+    IOReturn setReport(IOMemoryDescriptor *report, IOHIDReportType type, IOOptionBits options = 0) override {
+        const unsigned id = options & 0xff;
+        uint8_t b[16] = {};
+        size_t n = report ? report->getLength() : 0;
+        if (n > sizeof(b)) n = sizeof(b);
+        if (n && report->prepare() == kIOReturnSuccess) {
+            report->readBytes(0, b, n);
+            report->complete();
+        }
+        if (id == 1 && n >= 2) asked = b[1];            // what the next read of report 1 is the answer to
+        note("set", id, type, n, b[0] == id && n >= 2 ? b[1] : b[0], kIOReturnSuccess);
+        return kIOReturnSuccess;
+    }
+    IOReturn getReport(IOMemoryDescriptor *report, IOHIDReportType type, IOOptionBits options = 0) override {
+        const unsigned id = options & 0xff;
+        uint8_t out[32];
+        const size_t n = id == 1 ? ZenTrackpad::answer(asked, out) : ZenTrackpad::feature((uint8_t)id, out);
+        const IOReturn result = n && report ? kIOReturnSuccess : kIOReturnUnsupported;
+        if (result == kIOReturnSuccess) report->writeBytes(0, out, n);
+        note("get", id, type, n, id == 1 ? asked : id, result);
+        return result;
+    }
+    void emit(const ZenTrackpad::Reports &r) {
+        for (unsigned i = 0; i < r.count; ++i) {
+            IOBufferMemoryDescriptor *d = IOBufferMemoryDescriptor::withBytes(r.bytes[i], r.length[i], kIODirectionOut);
+            if (!d) continue;
+            const IOReturn result = handleReport(d, kIOHIDReportTypeInput, 0);
+            if (!sent++) IOLog("AnathemaI2CHID: trackpad: first frame, handleReport status %x\n", (unsigned)result);
+            d->release();
+        }
+    }
+    // one precision report of the pad (report ID 4, 50 bytes)
+    void feed(const uint8_t *p, size_t n) {
+        ZenTrackpad::Reports r;
+        mt.convert(p, n, r);
+        emit(r);
+    }
+    // after the pad was reset: end what Apple thinks is still down, and begin again
+    void reset() {
+        if (mt.mask) {
+            ZenTrackpad::Reports r;
+            r.count = 0;
+            mt.lift(r, mt.ticks / 10);
+            emit(r);
+        }
+        mt = ZenTrackpad{};
+    }
+};
+OSDefineMetaClassAndStructors(AnathemaPadDevice, IOHIDDevice)
+
 // ---------------------------------------------------------------- one HID device
 
 class AnathemaI2CDevice : public IOHIDDevice {
@@ -81,6 +173,7 @@ public:
     HIDDispatchTrace dispatchTrace;
     InputStats stats;
     ZenPad pad;
+    AnathemaPadDevice *trackpad = nullptr;  // anpadgesture=2: the precision reports go there, as fingers
     bool precision = false;
     IOInterruptEventSource *interrupt;      // none: polled
 
@@ -113,6 +206,7 @@ public:
         uint8_t ack[2];
         transfer(controller, address, nullptr, 0, ack, 2);
         pad = ZenPad{};
+        if (trackpad) trackpad->reset();
     }
     void enablePrecision() {
         // HID-over-I2C SET_REPORT, feature report 3, Input Mode 3.
@@ -141,6 +235,10 @@ public:
         uint8_t mouse[5];
         uint8_t *report = buffer + 2;
         if (precision && report[0] == 4) {
+            if (trackpad) {
+                trackpad->feed(report, n);
+                return true;
+            }
             if (!pad.convert(report, n, mouse)) return true;
             report = mouse;
             n = sizeof(mouse);
@@ -273,7 +371,8 @@ class AnathemaI2CHID : public IOService {
         unsigned gesture = 0;
         OSData *name = OSDynamicCast(OSData, child->getProperty("name"));
         const bool zenGesture = PE_parse_boot_argn("anpadgesture", &gesture, sizeof(gesture)) &&
-            zenbook_poll_pad(gesture, node->getName(plane), child->getName(plane), address, 1) &&
+            (zenbook_poll_pad(gesture, node->getName(plane), child->getName(plane), address, 1) ||
+             zenbook_mt_pad(gesture, node->getName(plane), child->getName(plane), address, 1)) &&
             name && name->getLength() == sizeof("ASUF1209") &&
             !memcmp(name->getBytesNoCopy(), "ASUF1209", sizeof("ASUF1209"));
         const bool haveRegister = descriptorRegister(child, &reg);
@@ -325,6 +424,29 @@ class AnathemaI2CHID : public IOService {
         if (zenGesture && reg == 1 &&
             h->hid.data_register && h->hid.command_register && h->hid.max_input_length == 52)
             h->enablePrecision();
+        if (zenGesture && gesture == 2 && h->precision) {
+            // fingers for Apple's multitouch stack instead of the two-finger mouse. If this device does not start, the
+            // pad stays a mouse.
+            AnathemaPadDevice *t = OSTypeAlloc(AnathemaPadDevice);
+            unsigned id = 0;
+            if (t && PE_parse_boot_argn("anpadmtid", &id, sizeof(id)) && id && id <= 0xffff) t->product = (uint16_t)id;
+            if (t) t->location = 0x49330000u | address;
+            if (t && t->init() && t->attach(this)) {
+                if (t->start(this)) {
+                    t->registerService();
+                    h->trackpad = t;
+                    IOLog("AnathemaI2CHID: trackpad: Apple %04x:%04x, fingers for the multitouch stack\n",
+                          (unsigned)ZenTrackpad::kVendor, (unsigned)t->product);
+                    t = nullptr;
+                } else {
+                    t->detach(this);
+                }
+            }
+            if (t) {
+                IOLog("AnathemaI2CHID: trackpad: could not start, the pad stays a mouse\n");
+                t->release();
+            }
+        }
         if (PE_parse_boot_argn("anpadpoll", &force, sizeof(force)) &&
             zenbook_poll_pad(force, node->getName(plane), child->getName(plane), address, reg)) {
             IOLog("AnathemaI2CHID: I2CC.ETPD polling override, GPIO bypassed\n");

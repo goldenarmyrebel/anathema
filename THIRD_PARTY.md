@@ -409,3 +409,14 @@ wasmtime repository, https://github.com/bytecodealliance/wasmtime) and their dep
 Cranelift is licensed Apache-2.0 WITH LLVM-exception. An m27aot binary built with the feature must carry the
 Apache-2.0 licence text and the crates' NOTICE files where they have one; the LLVM exception removes the
 attribution requirement for the x86 code it generates.
+
+## VoodooInput (reference for a report format; no code used)
+
+`tools/m27/kext/AnathemaI2CHID/ZenTrackpad.h` gives Apple's multitouch driver the fingers of an I2C touchpad as the
+reports of an Apple Magic Trackpad 2. What that driver takes was read from its own x86_64 code (the 26C60 KDK). The
+acidanthera VoodooInput project (https://github.com/acidanthera/VoodooInput, GPL-2.0-or-later, commit d897813) was read
+as a reference of how a Magic Trackpad 2 answers: the byte values of feature reports D0, A1, D3 and 7F in `ZenTrackpad::feature`
+are those it gives (a Magic Trackpad 2's, whose meaning we do not know), and the idea of a mouse report 2 with the frame
+after byte 8 and a long vendor report in the descriptor is the same. No source was copied; the finger packing is written out
+from the layout (also in Linux's hid-magicmouse.c), and the descriptor, state machine, scaling and tests are our own. If those
+four byte strings are a problem they can be replaced by ones read from a real Magic Trackpad 2.
