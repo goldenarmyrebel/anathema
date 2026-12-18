@@ -20,6 +20,7 @@
 #include "i2chid.h"
 #include "ZenPad.h"
 #include "ZenTrackpad.h"
+#include "ZenTouch.h"
 
 enum { kMaxDevices = 4, kMaxInput = 1024 };
 
@@ -159,6 +160,47 @@ public:
 };
 OSDefineMetaClassAndStructors(AnathemaPadDevice, IOHIDDevice)
 
+// antouch=1: the touchscreen's fingers as a pointer that is where the finger is (ZenTouch.h)
+class AnathemaTouchDevice : public IOHIDDevice {
+    OSDeclareDefaultStructors(AnathemaTouchDevice)
+public:
+    ZenTouch touch;
+    uint32_t location = 0;
+    unsigned sent = 0;
+
+    IOReturn newReportDescriptor(IOMemoryDescriptor **descriptor) const override {
+        IOBufferMemoryDescriptor *d = IOBufferMemoryDescriptor::withBytes(ZenTouch::kDescriptor,
+            sizeof(ZenTouch::kDescriptor), kIODirectionOut);
+        if (!d) return kIOReturnNoMemory;
+        *descriptor = d;
+        return kIOReturnSuccess;
+    }
+    OSString *newTransportString() const override { return OSString::withCString("I2C"); }
+    OSString *newManufacturerString() const override { return OSString::withCString("Anathema"); }
+    OSString *newProductString() const override { return OSString::withCString("Touchscreen"); }
+    OSString *newSerialNumberString() const override { return OSString::withCString("Anathema ELAN9008"); }
+    OSNumber *newVendorIDNumber() const override { return OSNumber::withNumber(0x04f3, 32); }
+    OSNumber *newProductIDNumber() const override { return OSNumber::withNumber(0x0001, 32); }
+    OSNumber *newLocationIDNumber() const override { return OSNumber::withNumber(location, 32); }
+    OSNumber *newPrimaryUsagePageNumber() const override { return OSNumber::withNumber(kHIDPage_GenericDesktop, 32); }
+    OSNumber *newPrimaryUsageNumber() const override { return OSNumber::withNumber(kHIDUsage_GD_Mouse, 32); }
+
+    void feed(const uint8_t *p, size_t n) {
+        ZenTouch::Reports r;
+        touch.convert(p, n, r);
+        for (unsigned i = 0; i < r.count; ++i) {
+            IOBufferMemoryDescriptor *d = IOBufferMemoryDescriptor::withBytes(r.bytes[i], ZenTouch::kReport,
+                                                                              kIODirectionOut);
+            if (!d) continue;
+            const IOReturn result = handleReport(d, kIOHIDReportTypeInput, 0);
+            if (!sent++) IOLog("AnathemaI2CHID: touchscreen: first report, handleReport status %x\n", (unsigned)result);
+            d->release();
+        }
+    }
+    void reset() { touch = ZenTouch{}; }
+};
+OSDefineMetaClassAndStructors(AnathemaTouchDevice, IOHIDDevice)
+
 // ---------------------------------------------------------------- one HID device
 
 class AnathemaI2CDevice : public IOHIDDevice {
@@ -173,6 +215,7 @@ public:
     HIDDispatchTrace dispatchTrace;
     InputStats stats;
     ZenPad pad;
+    AnathemaTouchDevice *screen = nullptr;  // antouch=1: report 1 of the ELAN9008 goes there, as a pointer
     AnathemaPadDevice *trackpad = nullptr;  // anpadgesture=2: the precision reports go there, as fingers
     bool precision = false;
     IOInterruptEventSource *interrupt;      // none: polled
@@ -207,6 +250,7 @@ public:
         transfer(controller, address, nullptr, 0, ack, 2);
         pad = ZenPad{};
         if (trackpad) trackpad->reset();
+        if (screen) screen->reset();
     }
     void enablePrecision() {
         // HID-over-I2C SET_REPORT, feature report 3, Input Mode 3.
@@ -234,6 +278,10 @@ public:
         }
         uint8_t mouse[5];
         uint8_t *report = buffer + 2;
+        if (screen && report[0] == 1) {
+            screen->feed(report, n);
+            return true;
+        }
         if (precision && report[0] == 4) {
             if (trackpad) {
                 trackpad->feed(report, n);
@@ -375,6 +423,11 @@ class AnathemaI2CHID : public IOService {
              zenbook_mt_pad(gesture, node->getName(plane), child->getName(plane), address, 1)) &&
             name && name->getLength() == sizeof("ASUF1209") &&
             !memcmp(name->getBytesNoCopy(), "ASUF1209", sizeof("ASUF1209"));
+        unsigned touchArg = 0;
+        const bool zenTouch = PE_parse_boot_argn("antouch", &touchArg, sizeof(touchArg)) &&
+            zenbook_touch(touchArg, node->getName(plane), child->getName(plane)) &&
+            name && name->getLength() == sizeof("ELAN9008") &&
+            !memcmp(name->getBytesNoCopy(), "ELAN9008", sizeof("ELAN9008"));
         const bool haveRegister = descriptorRegister(child, &reg);
         if (!haveRegister && zenGesture) {
             // Confirmed DSDT register for this exact node on the Zenbook beta.
@@ -407,7 +460,7 @@ class AnathemaI2CHID : public IOService {
         const char *failed = nullptr;
         // 27's IOHIDEventDriver matches this property, which IOHIDInterface takes from the device: without it nothing
         // turns the reports into events
-        h->setProperty("HIDDefaultBehavior", "");
+        if (!zenTouch) h->setProperty("HIDDefaultBehavior", "");   // the touchscreen is given by its own device
         if (!h->attach(this)) failed = "attach";
         else if (!h->start(this)) { h->detach(this); failed = "start (report descriptor)"; }
         if (failed) {
@@ -444,6 +497,24 @@ class AnathemaI2CHID : public IOService {
             }
             if (t) {
                 IOLog("AnathemaI2CHID: trackpad: could not start, the pad stays a mouse\n");
+                t->release();
+            }
+        }
+        if (zenTouch) {
+            AnathemaTouchDevice *t = OSTypeAlloc(AnathemaTouchDevice);
+            if (t) t->location = 0x49340000u | address;
+            if (t && t->init() && t->attach(this)) {
+                if (t->start(this)) {
+                    t->registerService();
+                    h->screen = t;
+                    IOLog("AnathemaI2CHID: touchscreen: ELAN9008 at 0x%x as a pointer (tap, drag, two-finger scroll)\n", address);
+                    t = nullptr;
+                } else {
+                    t->detach(this);
+                }
+            }
+            if (t) {
+                IOLog("AnathemaI2CHID: touchscreen: could not start, the touchscreen is not used\n");
                 t->release();
             }
         }

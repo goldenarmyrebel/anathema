@@ -127,6 +127,14 @@ click. The image needs M27_LAPTOP=1 M27_MULTITOUCH=1 (70-stick-portable.sh). On 
 first boot read the log lines "AnathemaI2CHID: trackpad: host get/set report ...":
 they say what Apple's driver asked for. anpadpoll=1 is still needed as before.
 
+antouch=1 (new, host-tested and cross-built only): the ELAN9008 touchscreen on I2CA.TPL0 as an
+absolute pointer, with tap, drag and two-finger scroll (ZenTouch.h); M27_TOUCHSCREEN=1 in
+70-stick-portable.sh. Report 1: five contacts of 11 bytes, X 0..3984, Y 0..2256. Unknown until
+a boot: whether the pointer lands where the finger is, and whether the screen answers at all.
+
+PR 274 (xusb-primary): its six patch sites and the addTD anchor all match AppleUSBXHCI in the
+27.3 KDK build 26C60 (x86_64; the anchor is unique at 0x3c32). Not tested on a boot.
+
 MT7925 firmware files from linux-firmware 15110556531b are in WSL
 ~/mt7925-local.eTDBic only. check_mt7925_transfer.py verifies the pinned
 files and exercises six regions, 314 chunks, 1275712 bytes with an offline

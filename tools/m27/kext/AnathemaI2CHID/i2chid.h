@@ -218,6 +218,10 @@ inline bool zenbook_pad(unsigned flag, unsigned want, const char *bus, const cha
 inline bool zenbook_poll_pad(unsigned flag, const char *bus, const char *child, unsigned address, unsigned reg) {
     return zenbook_pad(flag, 1, bus, child, address, reg);
 }
+// antouch=1: the ELAN9008 touchscreen, I2CA.TPL0 (ZenTouch.h); its address is read from _CRS, not required here
+inline bool zenbook_touch(unsigned flag, const char *bus, const char *child) {
+    return flag == 1 && bus && child && !__builtin_strcmp(bus, "I2CA") && !__builtin_strcmp(child, "TPL0");
+}
 // anpadgesture=2: the same pad, its fingers given to Apple's multitouch stack (ZenTrackpad.h)
 inline bool zenbook_mt_pad(unsigned flag, const char *bus, const char *child, unsigned address, unsigned reg) {
     return zenbook_pad(flag, 2, bus, child, address, reg);

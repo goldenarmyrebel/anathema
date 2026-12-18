@@ -41,6 +41,8 @@ int main() {
     assert(!zenbook_poll_pad(1, "I2CC", "ETPD", 0x15, 2));
     assert(zenbook_mt_pad(2, "I2CC", "ETPD", 0x15, 1));                 // anpadgesture=2 is its own mode
     assert(!zenbook_mt_pad(1, "I2CC", "ETPD", 0x15, 1) && !zenbook_poll_pad(2, "I2CC", "ETPD", 0x15, 1));
+    assert(zenbook_touch(1, "I2CA", "TPL0") && !zenbook_touch(0, "I2CA", "TPL0") && !zenbook_touch(2, "I2CA", "TPL0") &&
+           !zenbook_touch(1, "I2CC", "ETPD") && !zenbook_touch(1, "I2CA", "ETPD") && !zenbook_touch(1, nullptr, "TPL0"));
     assert(!zenbook_mt_pad(2, "I2CA", "TPL0", 0x10, 1) && !zenbook_mt_pad(2, "I2CC", "ETPD", 0x15, 2));
     assert(!zenbook_mt_pad(0, "I2CC", "ETPD", 0x15, 1) && !zenbook_mt_pad(2, nullptr, "ETPD", 0x15, 1));
     assert(!zenbook_poll_pad(1, "I2CC", "ETPD", 0x10, 1));

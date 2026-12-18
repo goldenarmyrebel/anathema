@@ -397,6 +397,12 @@ if [ "${M27_MULTITOUCH:-0}" = 1 ]; then
   LAPTOP_KC+=(--keep-personality "com.apple.driver.AppleTopCaseDriverV2:Trackpad Intel MT2 Event Driver - TopCase - 835_832"
               --keep-personality "com.apple.driver.AppleTopCaseHIDEventDriver:DM - USB/SPI - Embedded")
 fi
+# M27_TOUCHSCREEN=1 (needs M27_LAPTOP=1; experimental, never run on a laptop): the Zenbook's ELAN9008 touchscreen
+# (I2CA.TPL0) as a pointer where the finger is: tap clicks, drag drags, two fingers scroll. Only a boot-arg (ZenTouch.h).
+if [ "${M27_TOUCHSCREEN:-0}" = 1 ]; then
+  [ "${M27_LAPTOP:-0}" = 1 ] || die "M27_TOUCHSCREEN=1 needs M27_LAPTOP=1 (AnathemaI2CHID reads the touchscreen)"
+  LAPTOP_ARGS="$LAPTOP_ARGS antouch=1"
+fi
 
 # ---- 4. kext collection (+ the IONDRV timing patch)
 log "kcbuild (a few minutes)"

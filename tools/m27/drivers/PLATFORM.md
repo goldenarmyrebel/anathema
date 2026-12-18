@@ -104,6 +104,12 @@ the fixed power button, embedded controller queries, GPIO-signalled ACPI events 
   personalities of `AppleTopCaseDriverV2`; the plist grows by 49 KB of its 512 KB. The macOS `70-stick.sh` and
   `anathema-setup` do not have it. Without the option, or if the device does not start, the pad is the mouse of
   `anpadgesture=1` (pointer, click, two-finger scroll).
+  **Touchscreen (`antouch=1`, Zenbook S16's ELAN9008 on `I2CA.TPL0`, not run on anything):** macOS has no touchscreen input,
+  so `AnathemaTouchDevice` (`ZenTouch.h`) gives report 1 (five contacts of 11 bytes, X 0..3984, Y 0..2256 over 344 x 215 mm,
+  layout read back through Windows' HID parser) to the system as an absolute pointer: a touch moves it there and presses
+  the button, a drag drags, two fingers scroll and pan. No pinch or other gesture, no pen (the same device has a pen
+  collection, report 6 with pressure and tilt, that is not read). Whether `IOHIDEventDriver` takes an absolute X/Y in a
+  mouse collection as a position is not known. Image recipe: `M27_LAPTOP=1 M27_TOUCHSCREEN=1` in `70-stick-portable.sh`.
 - `AnathemaAMDGPIO`: OpenBSD's `amdgpio(4)` for the GPIO controller of AMD's FCH (`AMDI0030`, `AMD0030`), as an
   `IOInterruptController`: on Ryzen laptops the touchpad's interrupt is a `GpioInt` on it. A client names the
   controller (`InterruptControllerName`) and `{ pin, GpioInt flags }` in its `IOInterruptControllers` and
