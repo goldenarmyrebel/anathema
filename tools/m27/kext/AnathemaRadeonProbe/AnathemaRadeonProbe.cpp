@@ -29,9 +29,9 @@ IOService *AnathemaRadeonProbe::probe(IOService *provider, SInt32 *) {
 #if defined(ANATHEMA_RADEON_DMA_DIAGNOSTIC)
     constexpr auto arg = "anradeondmacheck";
 #else
-    constexpr auto arg = "anradeonprobe";   // 1: the identity line; 2: also the config dump and link (read-only)
+    constexpr auto arg = "anradeonprobe";   // 1: the identity line; 2: also the config dump and link; 3: also extended config and 3 MMHUB registers (all read-only)
 #endif
-    if (!PE_parse_boot_argn(arg, &flag, sizeof(flag)) || (flag != 1 && flag != 2)) return nullptr;
+    if (!PE_parse_boot_argn(arg, &flag, sizeof(flag)) || (flag < 1 || flag > 3)) return nullptr;
     auto *gpu = OSDynamicCast(IOPCIDevice, provider);
     if (!gpu) return nullptr;
     const auto id=anathema_radeon::PciIdentity{
@@ -42,7 +42,7 @@ IOService *AnathemaRadeonProbe::probe(IOService *provider, SInt32 *) {
     if (!anathema_radeon::exact_zenbook(id)) return nullptr;
     IOLog("AnathemaRadeonProbe: %04x:%04x subsystem %04x:%04x rev %02x; firmware display unchanged, no GPU queue\n",
           id.vendor,id.device,id.subsystem_vendor,id.subsystem_device,id.revision);
-    if (flag == 2) {
+    if (flag >= 2) {
         // Read-only: the 256 bytes of PCI config space, the BARs as the firmware left them, the PCIe link. No write of any
         // kind, no BAR mapping, no bus mastering. Answers upstream's request for the config dump behind the exact match.
         uint32_t cfg[64];
@@ -67,6 +67,31 @@ IOService *AnathemaRadeonProbe::probe(IOService *provider, SInt32 *) {
         OSObject *iommu = gpu->copyProperty("iommu-parent");
         IOLog("AnathemaRadeonProbe: iommu-parent %s\n", iommu ? "present" : "absent");
         if (iommu) iommu->release();
+    }
+    if (flag == 3) {
+        // Still read-only. The extended config space (0x100..0x3ff: AER, ATS, PASID, resizable BAR...) and, mapped from BAR5, the
+        // three MMHUB registers the third-party driver reads first, which say where VRAM sits and how big it is (the BIOS UMA
+        // size). 0xffffffff would mean the register block does not answer there. Nothing is written. mode 3 maps BAR5 only.
+        for (unsigned o = 0x100; o < 0x400; o += 16)
+            IOLog("AnathemaRadeonProbe: ecfg %03x: %08x %08x %08x %08x\n", o, gpu->configRead32(o), gpu->configRead32(o + 4),
+                  gpu->configRead32(o + 8), gpu->configRead32(o + 12));
+        IOMemoryMap *regs = gpu->mapDeviceMemoryWithRegister(kIOPCIConfigBaseAddress5);
+        if (!regs) {
+            IOLog("AnathemaRadeonProbe: BAR5 could not be mapped\n");
+        } else {
+            const uint64_t bytes = regs->getLength();
+            volatile uint32_t *r = (volatile uint32_t *)regs->getVirtualAddress();
+            static const struct { uint32_t dword; const char *name; } k[] = {
+                {0x1A000 + 0x9ec, "MMHUB FB_LOCATION_BASE"}, {0x1A000 + 0x9ed, "MMHUB FB_LOCATION_TOP"},
+                {0x1A000 + 0x9d7, "MMHUB FB_OFFSET"},
+            };
+            IOLog("AnathemaRadeonProbe: BAR5 mapped, %llu bytes\n", (unsigned long long)bytes);
+            for (const auto &e : k) {
+                if ((uint64_t)e.dword * 4 + 4 > bytes) { IOLog("AnathemaRadeonProbe: %s outside the mapping\n", e.name); continue; }
+                IOLog("AnathemaRadeonProbe: %s (dword %05x) = %08x\n", e.name, e.dword, r[e.dword]);
+            }
+            regs->release();
+        }
     }
 #if defined(ANATHEMA_RADEON_DMA_DIAGNOSTIC)
     return this; // Separate match category in the diagnostic bundle only.

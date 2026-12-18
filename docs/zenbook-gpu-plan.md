@@ -61,3 +61,17 @@ Ten files from linux-firmware tag 20260916 (gitlab.com raw, 1.9 MB in all, kept 
 SHA-256 list of the third-party `fetch-amdgpu-fw.sh`. That shows they are the files that script pins, not that AMD published those
 hashes. `inspect_firmware.py` parses the six GC headers but reports `crc_matches_payload=False` for all of them: its CRC range is
 not the one AMD's header uses. Checked: the header crc covers everything after the 32-byte common header. The script now reports `crc_matches_after_header`, true for pfp, me, mec, mes_2 and mes1; false for rlc (header v2.3), which has a different layout and is not yet explained.
+
+## First native probe, 2026-12-18 (4-core boot, `anradeonprobe=2`)
+1002:150e subsystem 1043:1df3 rev c4, class 038000. Command 0006 (memory and bus master already on, left by the firmware).
+BAR0 0x8000000c (64-bit prefetchable, the 256 MB aperture at 0x8000000000), BAR2 0x9080000c (64-bit prefetchable, 2 MB
+doorbells at 0x90800000), BAR5 0xdc100000 (32-bit, 512 KB registers); Windows placed BAR2 and BAR5 elsewhere, so the addresses are
+not fixed. Capabilities: power management at 50, PCIe at 64 (trained 16 GT/s x16, as the internal link always reports), MSI at a0
+(64-bit, 4 vectors), MSI-X at c0 (4 vectors), vendor at 48. `iommu-parent` absent, with `dart=0` in the boot args.
+- BAR layout matches what PhxBringup maps (BAR0 aperture, BAR2 doorbells, BAR5 registers). Step 3's assumption holds.
+- No IOMMU mapper: the GPU is addressed by plain physical addresses, which is what PhxBringup does (physically contiguous buffers
+  below 2^47). So this is not a blocker. It makes the probe's DMA check (`radeon_iokit_scratch_dma.cpp`) pointless: it returns
+  `no-device-mapper` by design. Skip it; the proof is the verified GPU write (step 6). Unknown: whether the firmware left AMD-Vi
+  (IVRS table present) enabled with tables that block the GPU; the first write to system memory answers that.
+- Next probe level: `anradeonprobe=3` adds the extended config space and, from BAR5, the three MMHUB framebuffer registers (VRAM
+  base, top and offset: the UMA size). Read-only; maps BAR5 only.
