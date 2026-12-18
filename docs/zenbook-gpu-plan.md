@@ -55,3 +55,9 @@ Steps 7 to 9 can be rehearsed in QEMU with virtio-gpu (Venus or VirGL on the hos
 (39/39 on both). It checks the Metal layer, the shader translator and the desktop gate, **not** the Radeon driver, firmware or
 DMA path: those only run on the laptop. WSL here has `qemu-system-x86_64`, `/dev/kvm` and a `/dev/dri/renderD128` node.
 Existing host harness: `tools/m27/r273/virtio_gpu_qtest.py` (diskless). A full guest needs a stick built with PR 320/322/324.
+
+## Firmware check, 2026-12-18
+Ten files from linux-firmware tag 20260916 (gitlab.com raw, 1.9 MB in all, kept outside the repo in WSL `~/zenbook-gpu/fw`) match the
+SHA-256 list of the third-party `fetch-amdgpu-fw.sh`. That shows they are the files that script pins, not that AMD published those
+hashes. `inspect_firmware.py` parses the six GC headers but reports `crc_matches_payload=False` for all of them: its CRC range is
+probably not the one AMD's header uses, so that line is not a corruption signal until the script is checked against amdgpu_ucode.h.
