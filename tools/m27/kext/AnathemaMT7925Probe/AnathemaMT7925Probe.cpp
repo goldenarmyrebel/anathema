@@ -35,7 +35,24 @@ IOService *AnathemaMT7925Probe::probe(IOService *provider, SInt32 *) {
     if (!card) return nullptr;
     // the config space is read first and the time it takes is logged: a probe that "prints nothing" and a probe that never
     // returns look the same from outside, and the card sits behind a link that may be asleep
-    IOLog("AnathemaMT7925Probe: probe entered (mode %u), reading config space\n", mode);
+    // The first native boot showed the card answering at 0.4 s (kernel enumeration) and a config read at 21.7 s taking 14.7 s and
+    // returning ffffffff: the link was down by then, and that read blocked the matching thread (and the input drivers behind it).
+    // So the bus is only touched with anmt7925cfg=1. Without it the probe logs what the registry already holds, and the
+    // card's power state, and leaves.
+    IOLog("AnathemaMT7925Probe: probe entered (mode %u), power state %u\n", mode, (unsigned)card->getPowerState());
+    unsigned cfgArg = 0;
+    if (!PE_parse_boot_argn("anmt7925cfg", &cfgArg, sizeof(cfgArg)) || cfgArg != 1) {
+        const char *keys[] = { "vendor-id", "device-id", "subsystem-vendor-id", "subsystem-id", "revision-id", "class-code" };
+        for (const char *k : keys) {
+            OSData *d = OSDynamicCast(OSData, card->getProperty(k));
+            uint32_t v = 0;
+            if (d && d->getLength() >= 4) memcpy(&v, d->getBytesNoCopy(), 4);
+            IOLog("AnathemaMT7925Probe: registry %s %08x\n", k, (unsigned)v);
+        }
+        IOLog("AnathemaMT7925Probe: config space not read (add anmt7925cfg=1 to read it)\n");
+        return nullptr;
+    }
+    IOLog("AnathemaMT7925Probe: reading config space\n");
     uint64_t t0 = mach_absolute_time();
     uint8_t cfg[mt7925::kConfig];
     for (unsigned o = 0; o < sizeof(cfg); o += 4) {
