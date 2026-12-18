@@ -381,6 +381,16 @@ if [ "${M27_LAPTOP:-0}" = 1 ]; then
   for k in AnathemaPS2 AnathemaPlatform AnathemaI2CHID AnathemaAMDGPIO; do log "$k ($KEXT_BUILD build)"; kext_build $k; done
   LAPTOP_ROOTS="net.summyt.anathema.ps2 net.summyt.anathema.platform net.summyt.anathema.i2chid net.summyt.anathema.amdgpio"; LAPTOP_ARGS=" anacpi_events=1"
 fi
+# M27_ZENBOOK_PROBES=1 (needs M27_LAPTOP=1): read-only inventories of the Zenbook's two cards that have no macOS driver, for the
+# first native boot: AnathemaRadeonProbe (880M, boot-arg anradeonprobe=1: IDs only) and AnathemaMT7925Probe (Wi-Fi,
+# anmt7925probe=2: config space, link, and 17 read-only dwords of BAR0; =1 leaves out the BAR0 reads). Neither claims its card.
+# The DMA check of the Radeon probe is a different build (RADEON_DMA_DIAGNOSTIC=1, boot-arg anradeondmacheck=1) and stays out.
+if [ "${M27_ZENBOOK_PROBES:-0}" = 1 ]; then
+  [ "${M27_LAPTOP:-0}" = 1 ] || die "M27_ZENBOOK_PROBES=1 needs M27_LAPTOP=1 (the probes are built the way the laptop drivers are)"
+  for k in AnathemaRadeonProbe AnathemaMT7925Probe; do log "$k ($KEXT_BUILD build)"; kext_build $k; done
+  LAPTOP_ROOTS="$LAPTOP_ROOTS net.summyt.anathema.radeonprobe net.summyt.anathema.mt7925probe"
+  LAPTOP_ARGS="$LAPTOP_ARGS anradeonprobe=1 anmt7925probe=2"
+fi
 # M27_MULTITOUCH=1 (needs M27_LAPTOP=1; experimental, off by default, never run on a Mac or a laptop): Apple's own
 # multitouch stack for the Zenbook's I2C touchpad (ASUF1209), so that macOS makes the gestures: AppleMultitouchDriver
 # and AppleTopCase's HID event driver and V2 personalities, from the 27.3 KDK, x86_64. AnathemaI2CHID presents the pad to

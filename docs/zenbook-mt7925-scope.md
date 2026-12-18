@@ -26,6 +26,11 @@ Linux mt76 driver, not yet read against this repository's code; check each file'
 5. **Wi-Fi 7 itself.** Association can stay at Wi-Fi 6 rates (HE) to start with; EHT and multi-link are not needed for a first working link.
 6. **Power.** Runtime power states (L0s/L1, deep sleep of the MCU) must be off at first, or the card goes away mid-scan.
 
+## Progress
+- Step 1 code is written: `tools/m27/kext/AnathemaMT7925Probe` (config space, PCIe link and 17 read-only BAR0 dwords; boot-args
+  `anmt7925probe=1|2`). Host test passes under ASan/UBSan and the kext links against the 26C60 kernel and IOPCIFamily; it has not run
+  on the card. In the portable recipe: `M27_LAPTOP=1 M27_ZENBOOK_PROBES=1`.
+
 ## Steps, each with a way to check it
 1. **Native read-only probe** (needs one boot): map BAR0, read the chip ID and revision, the ROM/firmware state, the
    WFDMA registers; no writes. Extends `AnathemaRadeonProbe`'s approach. Output: a log. This tells us whether the address
