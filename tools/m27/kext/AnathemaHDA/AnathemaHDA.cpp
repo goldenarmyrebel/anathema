@@ -2,6 +2,7 @@
 #include <IOKit/IOLib.h>
 #include <IOKit/audio/IOAudioBlitterLibDispatch.h>
 #include <kern/clock.h>
+#include <sys/param.h>
 
 OSDefineMetaClassAndStructors(AnathemaHDADevice, IOAudioDevice)
 OSDefineMetaClassAndStructors(AnathemaHDAEngine, IOAudioEngine)
@@ -276,6 +277,31 @@ bool AnathemaHDADevice::setUpInterrupt()
 
 // --- codec --------------------------------------------------------------------
 
+// Preserve the Zenbook capture inventory using azalia's parsed, enabled graph.
+static void logZenbookCaptureCandidates(codec_t *c, unsigned inputStreams)
+{
+	if (c->vid != 0x10ec0294 || c->subid != 0x1df31043 ||
+	    !c->w || c->wstart < 0 || c->wend <= c->wstart || c->wend > 256)
+		return;
+	LOG("Zenbook capture inventory: %u input streams", inputStreams);
+	for (nid_t adc = c->wstart; adc < c->wend; ++adc) {
+		const widget_t *w = &c->w[adc];
+		if (w->type != COP_AWTYPE_AUDIO_INPUT || !azalia_widget_enabled(c, adc))
+			continue;
+		for (nid_t pin = c->wstart; pin < c->wend; ++pin) {
+			const widget_t *in = &c->w[pin];
+			if (in->type != COP_AWTYPE_PIN_COMPLEX || !azalia_widget_enabled(c, pin) ||
+			    !(in->d.pin.cap & COP_PINCAP_INPUT) ||
+			    CORB_CD_PORT(in->d.pin.config) == CORB_CD_NONE ||
+			    azalia_codec_fnode(c, pin, adc, 0) < 0)
+				continue;
+			LOG("capture candidate adc %02x <- pin %02x default %08x caps %08x digital %u",
+			    (unsigned)adc, (unsigned)pin, in->d.pin.config, in->d.pin.cap,
+			    (unsigned)((w->widgetcap & COP_AWCAP_DIGITAL) != 0));
+		}
+	}
+}
+
 // the first codec with analog jacks; HDMI ones (a graphics card's) are not for us
 bool AnathemaHDADevice::openCodec()
 {
@@ -293,6 +319,7 @@ bool AnathemaHDADevice::openCodec()
 		int err = azalia_codec_init(&codec);
 		if (!err && codec.codec_type == AZ_CODEC_TYPE_ANALOG && codec.dacs.ngroups > 0 && !azalia_mixer_default(&codec)) {
 			LOG("codec %d: %s (%08x, subsystem %08x)", a, codec.name ? codec.name : "unknown", codec.vid, codec.subid);
+			logZenbookCaptureCandidates(&codec, HDA_GCAP_ISS(gcap));
 			codecOpen = true;
 			return true;
 		}
@@ -427,7 +454,7 @@ void AnathemaHDADevice::setUpRouting()
 		mc.un.value.num_channels = 2;
 		int steps = COP_AMPCAP_NUMSTEPS(w->inamp_cap);
 		if (steps && (w->widgetcap & COP_AWCAP_INAMP)) {
-			int max = AUDIO_MAX_GAIN - AUDIO_MAX_GAIN % steps, boost = mic ? IOMin(kMicBoostSteps, steps) : 0;
+			int max = AUDIO_MAX_GAIN - AUDIO_MAX_GAIN % steps, boost = mic ? MIN(kMicBoostSteps, steps) : 0;
 			mc.un.value.level[0] = mc.un.value.level[1] = (u_char)(boost * max / steps);
 			azalia_mixer_set(&codec, pin, 0, &mc);
 		}
@@ -454,7 +481,7 @@ void AnathemaHDADevice::setVolume(SInt32 v)
 	mixer_ctrl_t mc = {};
 	mc.type = AUDIO_MIXER_VALUE;
 	mc.un.value.num_channels = 2;
-	mc.un.value.level[0] = mc.un.value.level[1] = (u_char)(IOMin(v, steps) * (AUDIO_MAX_GAIN / steps));
+	mc.un.value.level[0] = mc.un.value.level[1] = (u_char)(MIN(v, steps) * (AUDIO_MAX_GAIN / steps));
 	azalia_mixer_set(&codec, codec.playvols.master, MI_TARGET_PLAYVOL, &mc);
 	// the DACs of the surround jacks are not in azalia's group
 	const convgroup_t *g = &codec.dacs.groups[0];
@@ -563,7 +590,7 @@ void AnathemaHDADevice::setInput(int i, SInt32 gain, bool mute)
 {
 	nid_t adc = inputs[i].adc;
 
-	inputs[i].gain = IOMin(gain, (SInt32)COP_AMPCAP_NUMSTEPS(adcCaps));
+	inputs[i].gain = MIN(gain, (SInt32)COP_AMPCAP_NUMSTEPS(adcCaps));
 	inputs[i].muted = mute;
 	if (!adc || !(codec.w[adc].widgetcap & COP_AWCAP_INAMP))
 		return;
@@ -811,7 +838,7 @@ bool AnathemaHDAEngine::addFormats(IOAudioStream *stream)
 					chosen = fmt;
 					chosenRate = sr;
 				}
-				channels = IOMax(channels, ch);	// for the buffer's size
+				channels = MAX(channels, ch);	// for the buffer's size
 			}
 		}
 	}
@@ -1022,7 +1049,7 @@ IOReturn AnathemaHDAEngine::performAudioEngineStop()
 		for (UInt32 i = 0; i < kFrames * channels; i++) {
 			SInt32 v = frameBytes == channels * 2 ? ((SInt16 *)bufMem->getBytesNoCopy())[i] * 65536 :
 								((SInt32 *)bufMem->getBytesNoCopy())[i];
-			peak = IOMax(peak, (UInt32)(v < 0 ? -(SInt64)v : v));
+			peak = MAX(peak, (UInt32)(v < 0 ? -(SInt64)v : v));
 		}
 		LOG("the last buffer recorded peaks at %u.%02u%% of full scale", (UInt32)((UInt64)peak * 100 >> 31),
 		    (UInt32)(((UInt64)peak * 10000 >> 31) % 100));

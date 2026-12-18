@@ -197,6 +197,24 @@ Copyright (c) 2013 Yojiro UO), its header kept at the top of the file; the IOKit
 `axen_hw.h` restates the register values axen uses in Anathema's words: OpenBSD's `if_axenreg.h` carries a copyright
 line but no licence grant, so no text was taken from it.
 
+## OpenBSD uslcom(4) (AnathemaUSBConsole, CP210x set-up)
+
+`tools/m27/kext/AnathemaUSBConsole/usbser_proto.h` issues the CP210x set-up requests OpenBSD's
+`sys/dev/usb/uslcom.c` revision 1.45 issues (ISC, Copyright (c) 2006 Jonathan Gray): the request codes, values,
+order and the SET_FLOW words. The code is Anathema's own. The ISC notice:
+
+> Permission to use, copy, modify, and distribute this software for any purpose with or without fee is hereby
+> granted, provided that the above copyright notice and this permission notice appear in all copies.
+>
+> THE SOFTWARE IS PROVIDED "AS IS" AND THE AUTHOR DISCLAIMS ALL WARRANTIES WITH REGARD TO THIS SOFTWARE INCLUDING ALL
+> IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS. IN NO EVENT SHALL THE AUTHOR BE LIABLE FOR ANY SPECIAL, DIRECT,
+> INDIRECT, OR CONSEQUENTIAL DAMAGES OR ANY DAMAGES WHATSOEVER RESULTING FROM LOSS OF USE, DATA OR PROFITS, WHETHER IN
+> AN ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING OUT OF OR IN CONNECTION WITH THE USE OR
+> PERFORMANCE OF THIS SOFTWARE.
+
+The FTDI requests are FTDI's own protocol values (also listed in OpenBSD's `uftdireg.h`), and the baud divisor
+follows FTDI's application note AN232B-05. No code was taken from OpenBSD's uftdi(4) or from Linux.
+
 ## OpenBSD em(4) (AnathemaEM, Intel gigabit Ethernet)
 
 From OpenBSD src, each file with its own header and `$OpenBSD$` revision kept (see
@@ -391,3 +409,29 @@ wasmtime repository, https://github.com/bytecodealliance/wasmtime) and their dep
 Cranelift is licensed Apache-2.0 WITH LLVM-exception. An m27aot binary built with the feature must carry the
 Apache-2.0 licence text and the crates' NOTICE files where they have one; the LLVM exception removes the
 attribution requirement for the x86 code it generates.
+
+## VoodooInput (reference for a report format; no code used)
+
+`tools/m27/kext/AnathemaI2CHID/ZenTrackpad.h` gives Apple's multitouch driver the fingers of an I2C touchpad as the
+reports of an Apple Magic Trackpad 2. What that driver takes was read from its own x86_64 code (the 26C60 KDK). The
+acidanthera VoodooInput project (https://github.com/acidanthera/VoodooInput, GPL-2.0-or-later, commit d897813) was read
+as a reference of how a Magic Trackpad 2 answers: the byte values of feature reports D0, A1, D3 and 7F in `ZenTrackpad::feature`
+are those it gives (a Magic Trackpad 2's, whose meaning we do not know), and the idea of a mouse report 2 with the frame
+after byte 8 and a long vendor report in the descriptor is the same. No source was copied; the finger packing is written out
+from the layout (also in Linux's hid-magicmouse.c), and the descriptor, state machine, scaling and tests are our own. If those
+four byte strings are a problem they can be replaced by ones read from a real Magic Trackpad 2.
+
+## Strix Point core driver (AnathemaRadeon)
+
+`tools/m27/kext/AnathemaRadeon/` is `kernel/PhxBringup` and `common/include` from https://github.com/Shrewdzl/strix-point-radeon-macos
+(commit e1eabe5), used under its MIT option: Copyright (c) 2026 luuumi-dev and the nullarc contributors, text in `LICENSE.MIT`.
+`PhxNativeABI.h` follows layouts of Cobalt64's Navi48NativeABI.h (BSD-3-Clause, (c) 2026 the Navi48 project) and values of the
+amdgpu drm header (MIT). Changes: an opt-in boot-arg gate, the bundle identifier and the build script. The same repository's
+`PhxAccel` and `NVMTLDriver` are PolyForm Noncommercial and are not used.
+
+## Linux mt76, MT7925 (connac3) hardware layer
+
+`tools/m27/kext/AnathemaMT7925/mt7925_hw.h` is ported from the same **Linux v6.18.67** tree (commit 18432203ad73,
+ISC): `mt7925/pci.c` (the BAR0 address map and the L1/L2 remap), `mt7925/regs.h` and `mt792x_regs.h` (registers), and
+`mt792x_dma.c` (WFSYS reset, DMA prefetch, disable and enable). Copyright (C) 2023 MediaTek Inc. The ISC notice is in the file.
+It is not run on the card; the host test drives it against a register model.

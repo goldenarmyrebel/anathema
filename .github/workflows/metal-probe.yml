@@ -1,0 +1,31 @@
+name: Build Zenbook and VirtIO Metal probe
+on: workflow_dispatch
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: macos-latest
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: tools/m27/r273/radeon
+    steps:
+      - uses: actions/checkout@v4
+      - name: Validate readback fixtures
+        run: |
+          clang -std=c17 -Wall -Wextra -Werror -fsanitize=address,undefined \
+            test_radeon880m_probe_core.c -o "$RUNNER_TEMP/check"
+          "$RUNNER_TEMP/check"
+      - name: Build x86_64 Metal client
+        run: |
+          xcrun --sdk macosx clang -arch x86_64 -mmacosx-version-min=12.0 -fobjc-arc -fblocks \
+            -Wall -Wextra -Werror -framework Foundation -framework Metal -framework IOKit \
+            radeon880m_metal_probe.m -o radeon880m_metal_probe
+          codesign --force --sign - radeon880m_metal_probe
+          codesign --verify radeon880m_metal_probe
+          tar -czf metal-probe.tar.gz radeon880m_metal_probe README.md
+      - uses: actions/upload-artifact@v4
+        with:
+          name: metal-probe-x86_64
+          path: tools/m27/r273/radeon/metal-probe.tar.gz
+          if-no-files-found: error

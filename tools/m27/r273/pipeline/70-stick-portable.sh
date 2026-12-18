@@ -381,11 +381,67 @@ if [ "${M27_LAPTOP:-0}" = 1 ]; then
   for k in AnathemaPS2 AnathemaPlatform AnathemaI2CHID AnathemaAMDGPIO; do log "$k ($KEXT_BUILD build)"; kext_build $k; done
   LAPTOP_ROOTS="net.summyt.anathema.ps2 net.summyt.anathema.platform net.summyt.anathema.i2chid net.summyt.anathema.amdgpio"; LAPTOP_ARGS=" anacpi_events=1"
 fi
+# M27_ZENBOOK_PROBES=1 (needs M27_LAPTOP=1): read-only inventories of the Zenbook's two cards that have no macOS driver, for the
+# first native boot: AnathemaRadeonProbe (880M, boot-arg anradeonprobe=1: IDs only, =2: also the config dump and PCIe link, =3: also the extended config space and the three MMHUB framebuffer registers (BAR5 mapped, read-only)) and AnathemaMT7925Probe (Wi-Fi,
+# anmt7925probe=2: config space, link, and 17 read-only dwords of BAR0; =1 leaves out the BAR0 reads). Neither claims its card.
+# The DMA check of the Radeon probe is a different build (RADEON_DMA_DIAGNOSTIC=1, boot-arg anradeondmacheck=1) and stays out.
+if [ "${M27_ZENBOOK_PROBES:-0}" = 1 ]; then
+  [ "${M27_LAPTOP:-0}" = 1 ] || die "M27_ZENBOOK_PROBES=1 needs M27_LAPTOP=1 (the probes are built the way the laptop drivers are)"
+  for k in AnathemaRadeonProbe AnathemaMT7925Probe; do log "$k ($KEXT_BUILD build)"; kext_build $k; done
+  LAPTOP_ROOTS="$LAPTOP_ROOTS net.summyt.anathema.radeonprobe net.summyt.anathema.mt7925probe"
+  LAPTOP_ARGS="$LAPTOP_ARGS anradeonprobe=3 anmt7925probe=2"
+fi
+# M27_MT7925_BRINGUP=1 (needs M27_LAPTOP=1; experimental, never run on a card): kext/AnathemaMT7925 goes into the collection but is
+# inert unless the boot-arg anmt7925bringup=1 (firmware/driver own, chip id, WFSYS reset) or =2 (also five DMA rings, engine on, then
+# off and freed) is added by hand, after AnathemaMT7925Probe's log has been read. It loads no firmware and joins no network.
+if [ "${M27_MT7925_BRINGUP:-0}" = 1 ]; then
+  [ "${M27_LAPTOP:-0}" = 1 ] || die "M27_MT7925_BRINGUP=1 needs M27_LAPTOP=1"
+  log "AnathemaMT7925 ($KEXT_BUILD build)"; kext_build AnathemaMT7925
+  LAPTOP_ROOTS="$LAPTOP_ROOTS net.summyt.anathema.mt7925"
+fi
+# M27_RADEON=1 (needs M27_LAPTOP=1; experimental, never run on a laptop): the Strix Point core driver (kext/AnathemaRadeon, class
+# PhxBringup, MIT) goes into the collection but stays inert: it does nothing, not even map a BAR, unless the boot-arg anradeon=1
+# is added by hand. Add it only after AnathemaRadeonProbe's log has been read. It brings no firmware and no userspace tools.
+if [ "${M27_RADEON:-0}" = 1 ]; then
+  [ "${M27_LAPTOP:-0}" = 1 ] || die "M27_RADEON=1 needs M27_LAPTOP=1 (it is built the way the laptop drivers are)"
+  log "AnathemaRadeon ($KEXT_BUILD build)"; kext_build AnathemaRadeon
+  LAPTOP_ROOTS="$LAPTOP_ROOTS net.summyt.anathema.radeon"
+fi
+# M27_MULTITOUCH=1 (needs M27_LAPTOP=1; experimental, off by default, never run on a Mac or a laptop): Apple's own
+# multitouch stack for the Zenbook's I2C touchpad (ASUF1209), so that macOS makes the gestures: AppleMultitouchDriver
+# and AppleTopCase's HID event driver and V2 personalities, from the 27.3 KDK, x86_64. AnathemaI2CHID presents the pad to
+# them as an Apple trackpad when the boot-arg anpadgesture=2 is set (this adds it; the polling override anpadpoll=1 is
+# still the caller's). The collection reserves 512 KB of plist and AppleTopCaseDriverV2 alone has 185 personalities,
+# 1.5 MB: only the Intel MT2 trackpad (Apple 0x5ac, product 832: what AnathemaI2CHID presents) stays of them, and of the
+# 12 of AppleTopCaseHIDEventDriver one that matches nothing here (its trackpad one is 24 KB). anpadmtid=<id> takes
+# another product ID only where a personality for it was kept, so it needs the list here to be changed.
+LAPTOP_KC=()
+if [ "${M27_MULTITOUCH:-0}" = 1 ]; then
+  [ "${M27_LAPTOP:-0}" = 1 ] || die "M27_MULTITOUCH=1 needs M27_LAPTOP=1 (AnathemaI2CHID makes the trackpad it feeds)"
+  LAPTOP_ROOTS="$LAPTOP_ROOTS com.apple.driver.AppleMultitouchDriver com.apple.driver.AppleTopCaseHIDEventDriver com.apple.driver.AppleTopCaseDriverV2"
+  LAPTOP_ARGS="$LAPTOP_ARGS anpadgesture=2"
+  LAPTOP_KC+=(--keep-personality "com.apple.driver.AppleTopCaseDriverV2:Trackpad Intel MT2 Event Driver - TopCase - 835_832"
+              --keep-personality "com.apple.driver.AppleTopCaseHIDEventDriver:DM - USB/SPI - Embedded")
+fi
+# M27_PADMOUSE=1 (needs M27_LAPTOP=1; use with anpadgesture=1, which the touchpad boot args already carry): the pad presents a
+# mouse-only report descriptor (anpadmouse=1), so Apple's HID event driver stops logging "report not present in digitizer
+# collection" for every mouse report (2,924 lines in 12 s on the first 2-core boot, which pushed the probe logs out of the buffer).
+# Off by default: it replaces the one pad path that is known to move the pointer, so check the pointer still moves.
+if [ "${M27_PADMOUSE:-0}" = 1 ]; then
+  [ "${M27_LAPTOP:-0}" = 1 ] || die "M27_PADMOUSE=1 needs M27_LAPTOP=1"
+  LAPTOP_ARGS="$LAPTOP_ARGS anpadmouse=1"
+fi
+# M27_TOUCHSCREEN=1 (needs M27_LAPTOP=1; experimental, never run on a laptop): the Zenbook's ELAN9008 touchscreen
+# (I2CA.TPL0) as a pointer where the finger is: tap clicks, drag drags, two fingers scroll. Only a boot-arg (ZenTouch.h).
+if [ "${M27_TOUCHSCREEN:-0}" = 1 ]; then
+  [ "${M27_LAPTOP:-0}" = 1 ] || die "M27_TOUCHSCREEN=1 needs M27_LAPTOP=1 (AnathemaI2CHID reads the touchscreen)"
+  LAPTOP_ARGS="$LAPTOP_ARGS antouch=1"
+fi
 
 # ---- 4. kext collection (+ the IONDRV timing patch)
 log "kcbuild (a few minutes)"
 O=$S/ext_ovr
-python3 "$REPO/tools/kcbuild.py" --kernel "$KDK273/Kernels/kernel" \
+python3 "$REPO/tools/kcbuild.py" --kernel "$KDK273/Kernels/kernel" ${LAPTOP_KC[@]+"${LAPTOP_KC[@]}"} \
   --ext "$S/ext_ana" --ext "$KDK273/Extensions" \
   --override com.apple.iokit.CoreAnalyticsFamily="$O/CoreAnalyticsFamily.kext" \
   --override com.apple.iokit.IOGraphicsFamily="$O/IOGraphicsFamily.kext" \
@@ -436,9 +492,23 @@ cp "$M27T/debian/xmark-273.bin" "$S/xmark.bin"
 # full m27aot crash reports (symbol names, exception text, registers) on the local console: on for these test sticks,
 # since whoever boots one wants them; M27_CRASH_DETAIL=0 leaves only the two-line summary. Nothing leaves the machine.
 CRASH_ARGS=" m27aot_crash_detail=1"; [ "${M27_CRASH_DETAIL:-1}" = 0 ] && CRASH_ARGS=""
-CPU_ARGS=" cpus=1"; [ "${M27_CPUS:-1}" = 0 ] && CPU_ARGS=""
+# M27_CPUS=N starts N logical CPUs (default 1; 0 leaves cpus= out, which starts every CPU the MADT lists)
+case "${M27_CPUS:-1}" in 0) CPU_ARGS="";; *[!0-9]*) die "M27_CPUS must be a number";; *) CPU_ARGS=" cpus=${M27_CPUS:-1}";; esac
 printf '%s' "-v keepsyms=1 debug=0x14e npci=0x3000 dart=0${CPU_ARGS} kt_fixed_zones=200 kt_var_heaps=6 rd=uuid boot-uuid=${BOOT_UUID} ipc_control_port_options=0 serial=3 anxlog=1 dk=0x8001 anxcsrint=1${CRASH_ARGS}${LAPTOP_ARGS}" >"$S/xargs.txt"
 printf '1' >"$S/xpatch-amd"
+# Diagnostic marker files under \anathema, all off by default (docs/boot-report.md):
+#   M27_REPORT=1    \anathema\xreport: kernel checkpoints and panic text survive a warm reset, and the next loader start writes
+#                   report.txt about the previous run; M27_WATCHDOG=SECONDS adds \anathema\xwatchdog (10..7200)
+#   M27_BOOTNEXT=1  \anathema\xbootnext (needs this tree's loader, not an older BOOTX64.EFI): the loader sets the firmware's BootNext
+#                   to its own entry once, so a reset caused by the kernel starts this stick again instead of Windows, and
+#                   report.txt and the previous kernel log are not lost. The loader deletes the marker, so it works for one boot;
+#                   the next reset goes where the firmware's boot order says.
+EXTRA_MARKERS=""
+if [ "${M27_REPORT:-0}" = 1 ]; then
+  : >"$S/xreport"; EXTRA_MARKERS="$EXTRA_MARKERS xreport"
+  case "${M27_WATCHDOG:-}" in "") ;; *[!0-9]*) die "M27_WATCHDOG must be a number of seconds";; *) printf '%s' "$M27_WATCHDOG" >"$S/xwatchdog"; EXTRA_MARKERS="$EXTRA_MARKERS xwatchdog";; esac
+elif [ -n "${M27_WATCHDOG:-}" ]; then die "M27_WATCHDOG needs M27_REPORT=1"; fi
+if [ "${M27_BOOTNEXT:-0}" = 1 ]; then printf '1' >"$S/xbootnext"; EXTRA_MARKERS="$EXTRA_MARKERS xbootnext"; fi
 
 # ---- 9. the stick image: 200 MiB FAT32 superfloppy, written with mkfs.vfat + mtools (no mount, no root)
 log "stick.img"
@@ -448,12 +518,13 @@ dd if=/dev/null of="$IMG" bs=1 count=0 seek=$IMG_BYTES 2>/dev/null
 mkfs.vfat -F 32 -S 512 -n ESP -i 414E4154 "$IMG" >/dev/null || die "mkfs.vfat failed"
 for d in ::/EFI ::/EFI/BOOT ::/anathema; do mmd -i "$IMG" "$d"; done
 mcopy -o -i "$IMG" "$S/BOOTX64.EFI" ::/EFI/BOOT/BOOTX64.EFI
-for f in xkernel xkc.bin xcp.bin xcp2.bin xcp3.bin xmark.bin xargs.txt xpatch-amd; do mcopy -o -i "$IMG" "$S/$f" "::/anathema/$f"; done
+for f in xkernel xkc.bin xcp.bin xcp2.bin xcp3.bin xmark.bin xargs.txt xpatch-amd $EXTRA_MARKERS; do mcopy -o -i "$IMG" "$S/$f" "::/anathema/$f"; done
 # verify what the filesystem holds
 bad=0
 chk() { [ "$(mcopy -n -i "$IMG" "$2" - | md5f /dev/stdin)" = "$(md5f "$1")" ] || { bad=1; log "image copy of $2 differs"; }; }
 chk "$S/BOOTX64.EFI" ::/EFI/BOOT/BOOTX64.EFI
 for f in "${NAMES[@]}"; do [ "$f" = BOOTX64.EFI ] || chk "$S/$f" "::/anathema/$f"; done
+for f in $EXTRA_MARKERS; do chk "$S/$f" "::/anathema/$f"; done
 [ "$bad" = 0 ] || { rm -f "$IMG"; die "stick.img contents differ from the inputs"; }
 [ "$(sizef "$IMG")" = "$IMG_BYTES" ] || die "stick.img is $(sizef "$IMG") bytes, expected $IMG_BYTES"
 head -c 128 "$IMG" | grep -aq FAT32 || log "warning: stick.img does not look FAT32"

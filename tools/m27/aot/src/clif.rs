@@ -68,8 +68,19 @@ const RT: &[(&str, &[Type], Option<Type>)] = &[
     ("aot_x_d2h", &[F64], Some(I32)),
 ];
 
+/// runtime functions only Go programs' units call (declared only for them, so other objects stay as they were)
+const GO_RT: &[(&str, &[Type], Option<Type>)] = &[("aot_go_after", &[I64, I64, I64], Some(I32)), ("aot_bad_resume", &[I64], None)];
+
 fn rt_index(name: &str) -> usize {
-    RT.iter().position(|r| r.0 == name).unwrap()
+    RT.iter().position(|r| r.0 == name).unwrap_or_else(|| RT.len() + GO_RT.iter().position(|r| r.0 == name).unwrap())
+}
+
+fn rt_entry(k: usize) -> (&'static str, &'static [Type], Option<Type>) {
+    if k < RT.len() {
+        RT[k]
+    } else {
+        GO_RT[k - RT.len()]
+    }
 }
 
 /// What the threads that build functions need to name other symbols.
@@ -148,6 +159,7 @@ pub fn build(m: &Macho, p: &Program, jobs: usize, proto: &Lifter, typed: &(dyn F
         .map_err(|e| e.to_string())?;
     let rt: Vec<FuncId> = RT
         .iter()
+        .chain(GO_RT.iter().filter(|_| p.go))
         .map(|(n, ps, r)| module.declare_function(n, Linkage::Import, &sysv_sig(ps, *r)))
         .collect::<Result<_, _>>()
         .map_err(|e| e.to_string())?;
@@ -265,6 +277,11 @@ struct Fx<'a, 'b, 'c> {
     wmask: u64,
     /// registers it did write (checked against wmask afterwards)
     wrote: u64,
+    /// SSA mode: the vector registers loaded at entry (and after calls) and stored at exits, and the ones this lift used
+    vread: u32,
+    vwrite: u32,
+    vread_seen: u32,
+    vwrite_seen: u32,
     touched_flags: bool,
     /// values that are exactly what c holds for that register (loaded and not changed): no store needed
     clean: HashMap<Value, u8>,
@@ -329,13 +346,19 @@ fn lift_fn(lf: &mut Lifter, n: &Names<'_>, u: &Unit, fbc: &mut FunctionBuilderCo
         }
     }
     let mut fl = false;
-    for _ in 0..3 {
-        let (f, wrote, touched) = lift_once(lf, n, u, fbc, wmask, fl, fc)?;
-        if wrote & !wmask == 0 && (touched == fl) {
+    // vector registers (SSA mode): the ones the unit reads (loaded at entry) and writes (stored at exits), found the same
+    // way. All 32 were loaded and stored at every entry and exit, which made a small callback (a qsort comparator)
+    // move half a kilobyte through memory per call.
+    let (mut vread, mut vwrite) = (0u32, 0u32);
+    for _ in 0..4 {
+        let (f, wrote, touched, vr, vw) = lift_once(lf, n, u, fbc, wmask, fl, vread, vwrite, fc)?;
+        if wrote & !wmask == 0 && touched == fl && vr & !vread == 0 && vw & !vwrite == 0 {
             return Ok(f);
         }
         wmask |= wrote;
         fl = touched;
+        vread |= vr;
+        vwrite |= vw;
     }
     Err("unstable register set".into())
 }
@@ -348,7 +371,18 @@ fn reg_slot(r: u8) -> u32 {
     }
 }
 
-fn lift_once(lf: &mut Lifter, n: &Names<'_>, u: &Unit, fbc: &mut FunctionBuilderContext, wmask: u64, fl: bool, fc: cranelift_codegen::isa::TargetFrontendConfig) -> R<(ir::Function, u64, bool)> {
+#[allow(clippy::too_many_arguments)]
+fn lift_once(
+    lf: &mut Lifter,
+    n: &Names<'_>,
+    u: &Unit,
+    fbc: &mut FunctionBuilderContext,
+    wmask: u64,
+    fl: bool,
+    vread: u32,
+    vwrite: u32,
+    fc: cranelift_codegen::isa::TargetFrontendConfig,
+) -> R<(ir::Function, u64, bool, u32, u32)> {
     let mut func = ir::Function::with_name_signature(UserFuncName::user(0, u.entries[0] as u32), unit_sig());
     func.dfg.alias_regions.insert(ir::AliasRegionData { user_id: 1, description: "cpu".into() });
     let b = FunctionBuilder::new(&mut func, fbc);
@@ -374,6 +408,10 @@ fn lift_once(lf: &mut Lifter, n: &Names<'_>, u: &Unit, fbc: &mut FunctionBuilder
         fl,
         wmask,
         wrote: 0,
+        vread,
+        vwrite,
+        vread_seen: 0,
+        vwrite_seen: 0,
         touched_flags: false,
         clean: HashMap::new(),
         labels: HashMap::new(),
@@ -397,7 +435,7 @@ fn lift_once(lf: &mut Lifter, n: &Names<'_>, u: &Unit, fbc: &mut FunctionBuilder
         terminated: false,
     };
     let r = fx.body();
-    let (wrote, touched) = (fx.wrote, fx.touched_flags);
+    let (wrote, touched, vr, vw) = (fx.wrote, fx.touched_flags, fx.vread_seen, fx.vwrite_seen);
     if r.is_err() {
         fx.lf.unsup = unsup_before.0;
         fx.lf.dead_unsup = unsup_before.1;
@@ -419,7 +457,7 @@ fn lift_once(lf: &mut Lifter, n: &Names<'_>, u: &Unit, fbc: &mut FunctionBuilder
     }
     fx.b.seal_all_blocks();
     fx.b.finalize(fc);
-    Ok((func, wrote, touched))
+    Ok((func, wrote, touched, vr, vw))
 }
 
 impl<'a, 'b, 'c> Fx<'a, 'b, 'c> {
@@ -518,7 +556,7 @@ impl<'a, 'b, 'c> Fx<'a, 'b, 'c> {
     }
     fn rt(&mut self, name: &str, args: &[Value]) -> Option<Value> {
         let k = rt_index(name);
-        let (_, ps, r) = RT[k];
+        let (_, ps, r) = rt_entry(k);
         let f = self.fref(2, k as u32, sysv_sig(ps, r));
         let call = self.b.ins().call(f, args);
         self.b.inst_results(call).first().copied()
@@ -651,6 +689,10 @@ impl<'a, 'b, 'c> Fx<'a, 'b, 'c> {
             return;
         }
         for r in 0..32u8 {
+            // a register written on some paths only is stored at every exit: it needs its value from c on the others
+            if (self.vread | self.vwrite) & (1 << r) == 0 {
+                continue;
+            }
             let v = self.b.ins().load(I8X16, trusted(), self.c, OFF_V + 16 * r as i32);
             self.vclean.insert(v, r);
             self.b.def_var(self.vv[r as usize], v);
@@ -717,6 +759,9 @@ impl<'a, 'b, 'c> Fx<'a, 'b, 'c> {
             return;
         }
         for r in 0..32u8 {
+            if self.vwrite & (1 << r) == 0 {
+                continue;
+            }
             let v = self.b.use_var(self.vv[r as usize]);
             if self.vclean.get(&v) != Some(&r) {
                 self.b.ins().store(trusted(), v, self.c, OFF_V + 16 * r as i32);
@@ -835,6 +880,9 @@ impl<'a, 'b, 'c> Fx<'a, 'b, 'c> {
         self.lazy = None;
     }
     fn eh_check(&mut self, pc: u64) {
+        if self.lf.p.go {
+            return self.go_check(pc);
+        }
         let s = self.lf.p.eh.site(pc);
         let key = s.key.wrapping_sub(self.lf.m.base);
         let exc = self.cld(I64, -8);
@@ -893,6 +941,54 @@ impl<'a, 'b, 'c> Fx<'a, 'b, 'c> {
         self.terminated = false;
         self.lazy = None;
     }
+    /// Go programs (Lifter::go_check): after every call, an exception, a pending jump or a return to another pc than
+    /// this return site goes to aot_go_after: 1 lands on the pad, 2 goes on here, 0 returns.
+    fn go_check(&mut self, pc: u64) {
+        let s = self.lf.p.eh.site(pc);
+        let key = pc.wrapping_sub(self.lf.m.base);
+        let pad = s.pad.filter(|lp| self.lf.p.unit_of.get(lp) == Some(&self.u.id));
+        let exc = self.cld(I64, -8);
+        let lr = self.b.ins().load(I64, trusted(), self.c, 30 * 8);
+        let ret = self.img(pc + 4);
+        let off = self.b.ins().icmp(IntCC::NotEqual, lr, ret);
+        let has = self.b.ins().icmp_imm(IntCC::NotEqual, exc, 0);
+        let any = self.b.ins().bor(off, has);
+        let next = self.b.create_block();
+        let keep = (self.cache, self.vcache, self.fdirty);
+        let cold = self.b.create_block();
+        self.b.ins().brif(any, cold, &[], next, &[]);
+        self.b.set_cold_block(cold);
+        self.b.switch_to_block(cold);
+        let k = self.iconst(I64, (key | pad.is_none() as u64) as i64);
+        let c = self.c;
+        let r = self.rt("aot_go_after", &[c, k, ret]).unwrap();
+        let back = self.b.create_block();
+        let go_on = self.b.create_block();
+        if let Some(lp) = pad {
+            let land = self.b.create_block();
+            let not_land = self.b.create_block();
+            let one = self.b.ins().icmp_imm(IntCC::Equal, r, 1);
+            self.b.ins().brif(one, land, &[], not_land, &[]);
+            self.b.switch_to_block(land);
+            self.reload();
+            let blk = self.label(lp);
+            self.b.ins().jump(blk, &[]);
+            self.b.switch_to_block(not_land);
+        }
+        self.b.ins().brif(r, go_on, &[], back, &[]);
+        self.b.switch_to_block(back);
+        self.ret();
+        self.b.switch_to_block(go_on);
+        // the jump's target is this return site: the registers are the ones the code that jumped set
+        self.reload();
+        self.fload();
+        self.b.ins().jump(next, &[]);
+        self.b.switch_to_block(next);
+        (self.cache, self.vcache, self.fdirty) = keep;
+        self.terminated = false;
+        self.lazy = None;
+    }
+
     /// call unit / bridge / runtime with everything synced, reload afterwards
     fn call_unit(&mut self, t: u64, pc: u64) {
         if let Some(&(uu, e)) = self.lf.p.entry_of.get(&t) {
@@ -1206,6 +1302,7 @@ impl<'a, 'b, 'c> Fx<'a, 'b, 'c> {
     }
     fn vfull(&mut self, r: u8) -> Value {
         if !self.ebb {
+            self.vread_seen |= 1 << r;
             return self.b.use_var(self.vv[r as usize]);
         }
         if let Some(v) = self.vcache[r as usize] {
@@ -1218,6 +1315,7 @@ impl<'a, 'b, 'c> Fx<'a, 'b, 'c> {
     fn vput(&mut self, r: u8, v: Value) {
         let v = self.cast(I8X16, v);
         if !self.ebb {
+            self.vwrite_seen |= 1 << r;
             self.b.def_var(self.vv[r as usize], v);
             return;
         }
@@ -1332,23 +1430,95 @@ impl<'a, 'b, 'c> Fx<'a, 'b, 'c> {
         let o = self.vaddr(r) + (i as i32) * (if sz == 0 { 4 } else { 8 });
         self.cld(t, o)
     }
-    /// write lanes computed beforehand to c->v[rd], the rest of the register zero
+    /// write lanes computed beforehand to c->v[rd], the rest of the register zero. The lanes go into a zero vector of
+    /// their type (they were stored to a stack slot one at a time and read back, which made nbody's FP slow).
     fn put_lanes(&mut self, rd: u8, vals: &[Value]) {
-        let ss = self.b.create_sized_stack_slot(StackSlotData::new(StackSlotKind::ExplicitSlot, 16, 4));
-        let z = self.iconst(I64, 0);
-        self.b.ins().stack_store(I64, z, ss, 0);
-        self.b.ins().stack_store(I64, z, ss, 8);
-        let mut off = 0;
-        for &v in vals {
-            let w = self.b.func.dfg.value_type(v).bytes() as i32;
-            self.b.ins().stack_store(I64, v, ss, off);
-            off += w;
+        let Some(&v0) = vals.first() else {
+            let z = self.iconst(I64, 0);
+            let z = self.b.ins().splat(I64X2, z);
+            self.vput(rd, z);
+            return;
+        };
+        let t = self.b.func.dfg.value_type(v0);
+        if vals.iter().any(|&v| self.b.func.dfg.value_type(v) != t) || vals.len() as u32 * t.bytes() > 16 {
+            // lanes of different widths: one after another through a stack slot
+            let ss = self.b.create_sized_stack_slot(StackSlotData::new(StackSlotKind::ExplicitSlot, 16, 4));
+            let z = self.iconst(I64, 0);
+            self.b.ins().stack_store(I64, z, ss, 0);
+            self.b.ins().stack_store(I64, z, ss, 8);
+            let mut off = 0;
+            for &v in vals {
+                let w = self.b.func.dfg.value_type(v).bytes() as i32;
+                self.b.ins().stack_store(I64, v, ss, off);
+                off += w;
+            }
+            let lo = self.b.ins().stack_load(I64, I64, ss, 0);
+            let hi = self.b.ins().stack_load(I64, I64, ss, 8);
+            let o = self.vaddr(rd);
+            self.cst(lo, o);
+            self.cst(hi, o + 8);
+            return;
         }
-        let o = self.vaddr(rd);
-        let lo = self.b.ins().stack_load(I64, I64, ss, 0);
-        let hi = self.b.ins().stack_load(I64, I64, ss, 8);
-        self.cst(lo, o);
-        self.cst(hi, o + 8);
+        let vt = t.by(16 / t.bytes()).unwrap();
+        let z = self.iconst(I64, 0);
+        let z = self.b.ins().splat(I64X2, z);
+        let mut v = self.cast(vt, z);
+        for (k, &x) in vals.iter().enumerate() {
+            v = self.b.ins().insertlane(v, x, k as u8);
+        }
+        self.vput(rd, v);
+    }
+    /// The whole-vector form of a vector FP operation, where Cranelift has one with the same result as the arm64
+    /// instruction in every lane. `None`: the lane-by-lane form.
+    fn vfp_whole(&mut self, op: FOp, sz: u8, n: u8, rd: u8, rn: u8, rm: u8, idx: u8) -> Option<()> {
+        let bytes = n as u32 * if sz == 0 { 4 } else { 8 };
+        if n < 2 || !(bytes == 8 || bytes == 16) {
+            return None;
+        }
+        let vt = if sz == 0 { F32X4 } else { F64X2 };
+        // (FMAX/FMIN stay lane by lane: the vector forms give another NaN than arm64 for fmax v, v, v with a NaN lane)
+        let binary = matches!(op, FOp::Add | FOp::Sub | FOp::Mul | FOp::Div | FOp::Eq | FOp::Gt | FOp::Ge);
+        let unary = matches!(op, FOp::Abs | FOp::Neg | FOp::Sqrt | FOp::FrintP | FOp::FrintM | FOp::FrintZ | FOp::FrintN);
+        if !binary && !unary {
+            return None;
+        }
+        let a = self.vfull(rn);
+        let a = self.cast(vt, a);
+        let b = if !binary {
+            a
+        } else if idx == 255 {
+            let b = self.vfull(rm);
+            self.cast(vt, b)
+        } else {
+            let b = self.vfull(rm);
+            let b = self.cast(vt, b);
+            let e = self.b.ins().extractlane(b, idx);
+            self.b.ins().splat(vt, e)
+        };
+        let i = self.b.ins();
+        let r = match op {
+            FOp::Add => i.fadd(a, b),
+            FOp::Sub => i.fsub(a, b),
+            FOp::Mul => i.fmul(a, b),
+            FOp::Div => i.fdiv(a, b),
+            FOp::Eq => i.fcmp(FloatCC::Equal, a, b),
+            FOp::Gt => i.fcmp(FloatCC::GreaterThan, a, b),
+            FOp::Ge => i.fcmp(FloatCC::GreaterThanOrEqual, a, b),
+            FOp::Abs => i.fabs(a),
+            FOp::Neg => i.fneg(a),
+            FOp::Sqrt => i.sqrt(a),
+            FOp::FrintP => i.ceil(a),
+            FOp::FrintM => i.floor(a),
+            FOp::FrintZ => i.trunc(a),
+            _ => i.nearest(a),
+        };
+        let mut r = self.cast(I64X2, r);
+        if bytes == 8 {
+            let z = self.iconst(I64, 0);
+            r = self.b.ins().insertlane(r, z, 1);
+        }
+        self.vput(rd, r);
+        Some(())
     }
     fn hi0(&mut self, q: bool, rd: u8) {
         if !q {
@@ -1401,6 +1571,9 @@ impl<'a, 'b, 'c> Fx<'a, 'b, 'c> {
         self.b.ins().select(ge, up, tr)
     }
     fn vfp(&mut self, op: FOp, sz: u8, n: u8, rd: u8, rn: u8, rm: u8, idx: u8) -> R<()> {
+        if self.vfp_whole(op, sz, n, rd, rn, rm, idx).is_some() {
+            return Ok(());
+        }
         let ft = if sz == 0 { F32 } else { F64 };
         let it = if sz == 0 { I32 } else { I64 };
         let mut out = vec![];
@@ -2210,6 +2383,29 @@ impl<'a, 'b, 'c> Fx<'a, 'b, 'c> {
                 }
             }
         }
+        // Go: entry AOT_RESUME continues at the return site in CJMP(c) (the runtime's dispatch of a branch to it)
+        if let Some(rs) = self.lf.p.resume.get(u.id).filter(|r| !r.is_empty()).cloned() {
+            let resume = self.b.create_block();
+            let normal = self.b.create_block();
+            let is = self.b.ins().icmp_imm(IntCC::Equal, e, 0xffff_ffffu32 as i64);
+            self.b.ins().brif(is, resume, &[], normal, &[]);
+            self.b.switch_to_block(resume);
+            let t = self.b.ins().load(I64, trusted(), self.c, -16);
+            let base = self.img(self.lf.m.base);
+            let off = self.b.ins().isub(t, base);
+            let bad = self.b.create_block();
+            let mut sw = Switch::new();
+            for &a in &rs {
+                let blk = self.label(a);
+                sw.set_entry((a - self.lf.m.base) as u128, blk);
+            }
+            sw.emit(&mut self.b, off, bad);
+            self.b.switch_to_block(bad);
+            let c = self.c;
+            self.rt("aot_bad_resume", &[c]);
+            self.ret();
+            self.b.switch_to_block(normal);
+        }
         if u.entries.len() > 1 {
             let mut sw = Switch::new();
             for (k, &s) in u.entries.iter().enumerate() {
@@ -2828,6 +3024,17 @@ impl<'a, 'b, 'c> Fx<'a, 'b, 'c> {
                 self.reload();
                 self.fload();
                 self.eh_check(pc);
+            }
+            // Go programs: `ret xN` with N != 30 jumps to xN and leaves x30 alone. Go makes tail calls with it (method
+            // wrappers for an embedded interface: `ldp x1, x0, [x0]; ldr x1, [x1, #m]; ret x1`); to a return site it is
+            // a pending jump that the caller's frame takes. Elsewhere it stays a return: hand-written asm (dav1d) keeps
+            // its own return address in x15 and returns with `ret x15`.
+            Ret { rn } if rn != 30 && self.lf.p.go => {
+                let x = self.x(rn);
+                self.sync();
+                self.fsave();
+                self.tail_rt("aot_icall", &[self.c, x]);
+                self.dead();
             }
             Ret { .. } => {
                 self.exit_ret();
@@ -3619,7 +3826,7 @@ pub fn bridges(
         if std::env::var_os("M27AOT_CL_BRIDGE_LOG").is_some() {
             eprintln!("m27aot-bridge: B_{i} {name} {}", format!("{kind:?}").split(['(', ' ', '{']).next().unwrap_or(""));
         }
-        if !matches!(kind, Kind::Generic | Kind::Chkstk | Kind::Tlv | Kind::RegArg(_) | Kind::VaList(..) | Kind::VaFmtVia(..)) {
+        if !matches!(kind, Kind::Generic | Kind::Chkstk | Kind::Tlv | Kind::RegArg(_) | Kind::VaList(..) | Kind::VaFmtVia(..) | Kind::SetJmp(_) | Kind::LongJmp(_)) {
             targets.insert((i, x.clone()));
         }
         let mut body: Box<dyn FnMut(&mut Br, &[Value])> = match kind {
@@ -3627,6 +3834,14 @@ pub fn bridges(
                 g.generic.push((i, x.clone()));
                 continue;
             }
+            Kind::SetJmp(how) => {
+                g.setjmp.push((i, how));
+                continue;
+            }
+            Kind::LongJmp(how) => Box::new(move |b, _| {
+                let h = b.k32(how as i64);
+                b.call("aot_longjmp", &[I64, I32], None, &[b.c, h]);
+            }),
             Kind::Fatal => {
                 g.fatal.push((i, x.clone()));
                 let n = gl::fatal_name(i);
@@ -3685,6 +3900,16 @@ pub fn bridges(
                 b.setx(k, va);
                 let t = b.slot(&ts);
                 b.generic(t);
+            }),
+            Kind::PthreadStack(how) => Box::new(move |b, _| {
+                let t = b.slot(&ts);
+                let h = b.k32(how as i64);
+                b.call("aot_pthread_stack", &[I64, I64, I32], None, &[b.c, t, h]);
+            }),
+            Kind::Jit(how) => Box::new(move |b, _| {
+                let t = b.slot(&ts);
+                let h = b.k32(how as i64);
+                b.call("aot_jit_call", &[I64, I64, I32], None, &[b.c, t, h]);
             }),
             Kind::VaListFmt(k, flavor) => Box::new(move |b, _| {
                 let t = b.slot(&ts);
@@ -3903,6 +4128,7 @@ mod string_bridge_tests {
             variadic_sel: vec![],
             targets: vec![],
             generic: vec![],
+            setjmp: vec![],
             stret: vec![],
             fatal: vec![],
             csig: vec![],

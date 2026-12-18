@@ -172,6 +172,7 @@ def main():
     ap.add_argument("--strip", action="append", default=[], help="BUNDLE_ID:KEY removed from that bundle's plist record")
     ap.add_argument("--drop-personality", action="append", default=[], help="BUNDLE_ID:NAME removed from that bundle's IOKitPersonalities")
     ap.add_argument("--set-true", action="append", default=[], help="BUNDLE_ID:KEY set to true in that bundle's plist record")
+    ap.add_argument("--keep-personality", action="append", default=[], help="BUNDLE_ID:NAME: that bundle's plist record keeps only the personalities named this way (the others are dropped; one that does not exist is an error)")
     ap.add_argument("--personality-string", action="append", default=[],
                     help="BUNDLE_ID:NAME:KEY=VALUE string property added to one of that bundle's IOKitPersonalities")
     ap.add_argument("--rename", action="append", default=[], help="OLD_ID=NEW_ID rename in the plist record only")
@@ -430,6 +431,14 @@ def main():
                 for key in ("IOKitPersonalities", "IOKitPersonalities_x86_64"):
                     if key in d:
                         d[key] = {k: v for k, v in d[key].items() if k != pn}
+        kept = [kp.split(":", 1)[1] for kp in a.keep_personality if kp.split(":", 1)[0] == e["bid"]]
+        if kept:
+            keys = [k for k in ("IOKitPersonalities", "IOKitPersonalities_x86_64") if k in d]
+            for pn in kept:
+                if not any(pn in d[k] for k in keys):
+                    sys.exit("--keep-personality: %s has no personality %r" % (e["bid"], pn))
+            for k in keys:
+                d[k] = {n: v for n, v in d[k].items() if n in kept}
         for ps in a.personality_string:
             pb, pn, kv = ps.split(":", 2)
             pk, pv = kv.split("=", 1)

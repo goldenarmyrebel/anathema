@@ -16,6 +16,20 @@ For hangs after userspace starts, a diagnostic build can also [save snapshots on
 Take a photo of the screen instead (with `-v`, and without `serial=` on a PC that has no COM1 port, or the screen
 stops at `kdp_core zlib memory`).
 
+## Keeping the report when the kernel resets the machine: `\anathema\xbootnext`
+
+The report above is written by the next loader start. If the PC was started from the firmware's one-time boot menu and the
+kernel resets it (a CPU that never starts, a fault), the firmware goes on to its normal boot order, usually Windows, and
+the RAM that held the kernel's log is gone before the loader can save it. With an empty `\anathema\xbootnext` on the ESP
+the loader sets the UEFI variable `BootNext` to the entry it was started from (`BootCurrent`), deletes the marker, and
+boots the kernel. One reset later the firmware starts the same loader again, which writes `report.txt`, `kernel-prev.log`
+and the boot trail of the failed run before it boots the kernel a second time. The marker is deleted at once, so the
+second reset goes to the normal boot order and there is no reset loop. Nothing here is a fix for the reset itself.
+It needs this tree's loader; an older `BOOTX64.EFI` ignores the file. In the r273 portable recipe:
+`M27_REPORT=1 M27_BOOTNEXT=1` (and `M27_WATCHDOG=SECONDS` for a hang), with `M27_CPUS=2` for a two-CPU test.
+The loader's choice of entry could not be tried on a PC; the call compiles for the UEFI target. If the log says
+`bootnext: BootCurrent not readable`, the firmware does not give the loader an entry number and the file does nothing.
+
 ## Persistent single-stick logs
 
 The experimental 27.3 option saves loader checkpoints on the EFI partition and userspace snapshots
@@ -206,6 +220,14 @@ Check `xargs-try` and `xkc-try` to see which trial files the loader actually use
 immediately after the trial. The tool withholds the last checkpoint if the saved settings disagree, are missing,
 or the trial log is incomplete or says logging was disabled. Matching settings can recur on different boots.
 A checkpoint records entry into a function and cannot establish the cause of a failure.
+
+## Hardware inventory: `\anathema\xhwdump`
+
+With an empty `\anathema\xhwdump` on the ESP, the loader writes `\anathema\hwdump.txt` right after it opens the ESP,
+before it reads the kernel: the PCI functions, the USB controllers' port counts, the USB devices the firmware
+enumerated, SMBIOS model names (no serial numbers or UUID), the CPU brand and the ACPI table headers. It only reads,
+and the boot goes on as usual. `anathema-drvcov` turns the file into a list of devices with and without a driver; see
+[driver coverage](driver-coverage.md).
 
 ## For debugging: `\anathema\xstop`
 
