@@ -48,10 +48,14 @@ bool AnathemaPlatform::initACPI() {
     anacpiSetRsdp(rsdp);
     anacpiFindS3Block();
     const char *step = "AcpiInitializeSubsystem";
+    extern volatile SInt64 anacpiStallUs, anacpiSleepMs;
+    uint64_t t0 = mach_absolute_time(), t1 = t0, t2 = t0, t3 = t0;
     ACPI_STATUS s = AcpiInitializeSubsystem();
     if (ACPI_SUCCESS(s)) { step = "AcpiInitializeTables"; s = AcpiInitializeTables(NULL, 32, FALSE); }
     if (ACPI_SUCCESS(s)) { step = "AcpiLoadTables"; s = AcpiLoadTables(); }
+    t1 = mach_absolute_time();
     if (ACPI_SUCCESS(s)) { step = "AcpiEnableSubsystem"; s = AcpiEnableSubsystem(ACPI_FULL_INITIALIZATION); }
+    t2 = mach_absolute_time();
     if (ACPI_SUCCESS(s)) {
         // tell the firmware we route interrupts through the I/O APIC, before any _INI or _PRT runs
         ACPI_OBJECT arg = { ACPI_TYPE_INTEGER };
@@ -59,6 +63,14 @@ bool AnathemaPlatform::initACPI() {
         ACPI_OBJECT_LIST args = { 1, &arg };
         AcpiEvaluateObject(NULL, (char *)"\\_PIC", &args, NULL);
         step = "AcpiInitializeObjects"; s = AcpiInitializeObjects(ACPI_FULL_INITIALIZATION);
+    }
+    t3 = mach_absolute_time();
+    {   // where the start-up time went: the three phases, and what the AML's Stall (busy wait) and Sleep added up to
+        uint64_t a = 0, b = 0, c = 0;
+        absolutetime_to_nanoseconds(t1 - t0, &a); absolutetime_to_nanoseconds(t2 - t1, &b); absolutetime_to_nanoseconds(t3 - t2, &c);
+        IOLog("AnathemaACPI: start-up: tables %llu ms, enable %llu ms, objects (_INI) %llu ms; AML Stall total %lld ms, Sleep total %lld ms\n",
+              (unsigned long long)(a / 1000000), (unsigned long long)(b / 1000000), (unsigned long long)(c / 1000000),
+              (long long)(anacpiStallUs / 1000), (long long)anacpiSleepMs);
     }
     if (ACPI_FAILURE(s)) { IOLog("AnathemaACPI: %s: %s\n", step, AcpiFormatException(s)); return false; }
     return true;

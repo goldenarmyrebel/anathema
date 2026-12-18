@@ -111,8 +111,11 @@ ACPI_STATUS AcpiOsExecute(ACPI_EXECUTE_TYPE, ACPI_OSD_EXEC_CALLBACK fn, void *ct
     return AE_NO_MEMORY;
 }
 void AcpiOsWaitEventsComplete(void) { while (gPending) IOSleep(1); }
-void AcpiOsSleep(UINT64 ms) { IOSleep((unsigned)ms); }
-void AcpiOsStall(UINT32 us) { IODelay(us); }
+// totals of what the firmware's AML asked for, logged at the end of ACPI start-up (platform.cpp initACPI): a long start-up that is
+// mostly Stall (a busy wait, which the scheduler reports as "spinning") or Sleep says where the time went
+volatile SInt64 anacpiStallUs, anacpiSleepMs;
+void AcpiOsSleep(UINT64 ms) { OSAddAtomic64((SInt64)ms, &anacpiSleepMs); IOSleep((unsigned)ms); }
+void AcpiOsStall(UINT32 us) { OSAddAtomic64((SInt64)us, &anacpiStallUs); IODelay(us); }
 UINT64 AcpiOsGetTimer(void) {   // 100 ns units
     uint64_t abs, ns;
     clock_get_uptime(&abs);
