@@ -1,0 +1,51 @@
+# Zenbook S16 Radeon 880M: Vulkan and Metal plan (26C62)
+
+Status 2026-12-18: no GPU command has ever run on this 880M. Everything below "done" is a host check.
+
+## The hardware (read from Windows, read-only)
+PCI c4:00.0, 1002:150e, subsystem 1043:1df3, rev c4, class 038000, link 16 GT/s x16 (Windows' figure; the probe will show what
+macOS sees). BARs: a 256 MB prefetchable aperture at 0x8000000000 (BAR0), 2 MB at 0xDC000000 (doorbells, BAR2), 512 KB at
+0xDC500000 (registers, BAR5). Windows reports 512 MB of dedicated memory, so the BIOS UMA size is the smallest the third-party
+driver's code accepts (it needs >= 512 MB, and its tested size is 4 GB). A bigger UMA setting in the BIOS is the first thing to try.
+
+## What exists to build on
+| Piece | Licence | Use |
+|---|---|---|
+| `AnathemaRadeonProbe` (this repo, PR 252) | MIT | read-only inventory and one-page DMA check; first native boot |
+| Shrewdzl/strix-point-radeon-macos `kernel/PhxBringup`, `userspace/mesboot,fwplan,phxctl`, `common/` | MIT or GPL-2.0-only | PSP firmware load, GART, MES, rings, fences; the only Strix Point core driver that is claimed to have run. Verified on one other laptop only. |
+| same repo `kernel/PhxAccel`, `userspace/NVMTLDriver` | PolyForm Noncommercial | **not used**, not copied |
+| Mesa RADV with Darwin patches (`userspace/mesa-patches`, Cobalt64) | MIT | Vulkan on the core driver |
+| summythq/anathema PR 323 (`tools/m27/metal`) | MIT, clean-room | Metal on Vulkan; tested on Venus and lavapipe in QEMU, never on a Radeon |
+| AMD firmware (`linux-firmware`, tag 20260916) | AMD binary licence | downloaded, never committed |
+
+## Steps
+Each has a check. **[host]** runs on this PC or in WSL; **[boot]** needs the laptop booted natively from the new stick.
+
+1. **Read-only probe on the laptop** [boot]. Stick carries `M27_ZENBOOK_PROBES=1` with `anradeonprobe=1`, later the DMA build
+   (`RADEON_DMA_DIAGNOSTIC=1`, `anradeondmacheck=1`). Check: log lines with PCI config dump and BAR sizes; DMA check says
+   `idle-ring-sync-and-cleanup-ok` or why not (`no-device-mapper` would mean the 880M has no IOMMU mapper under macOS, which
+   changes how DMA is addressed).
+2. **Core driver builds and links here** [host]. DONE for PhxBringup 1.0.83: `tools/m27/r273/radeon/phx_link_check.sh` compiles
+   it with the portable toolchain, links it with `anathema-kextld` (300,520 bytes) and finds all 401 imports in the 26C60 kernel
+   and IOPCIFamily. This proves symbols only.
+3. **Import the core under its MIT licence with notices** [host]. Copy the MIT parts into `tools/m27/kext/AnathemaRadeon/`,
+   keep copyright headers, add to `THIRD_PARTY.md`. Check: builds in the stick recipe behind a new opt-in (`M27_RADEON=1`); nothing
+   from the noncommercial parts. Keep it unloaded unless `anradeon=1`.
+4. **Firmware pin and fetch** [host]. Fetch the ten linux-firmware files by pinned commit and SHA-256, check with the existing
+   `inspect_firmware.py`. Check: hashes match, headers parse. Firmware never committed.
+5. **Safe first bring-up: PSP rings, firmware load, stop** [boot]. No GART, no MES, no display. Check: PSP answers each command
+   with status 0 and the log says so. A wrong write can hang the laptop. Do it only after step 1, with a watchdog reboot.
+6. **One verified GPU write** [boot]. Run the fixed 13-dword packet from `radeon_owned_queue_words.h` through a compute queue and
+   read the word back. Check: `QueueProbe::Passed` logged. This is the line that decides whether the rest is worth doing.
+7. **RADV Vulkan on it** [host build, boot test]. Build Mesa with the Darwin patches on a Mac or with the cross toolchain, run
+   `vulkaninfo` and a compute test. Check: device listed, compute sample result correct.
+8. **Metal layer** [boot]. Build PR 323's bundle (`tools/m27/metal/build-macos.sh`) and run its `mtltest` against the RADV ICD.
+   Check: 39/39 cases pass, as it does on Venus. Metal 4 and WindowServer come after.
+9. **Desktop on the GPU** [boot]. Only with `anametal=1` for chosen apps first; WindowServer last.
+
+Steps 1, 5, 6, 8 and 9 need a native boot; 3, 4 and parts of 7 can be done here now.
+
+## Risks to say plainly
+- The third-party driver was verified on a different laptop (4 GB UMA, different panel). This laptop has 512 MB UMA by default.
+- Display takeover is not planned: the firmware framebuffer stays until steps 1 to 8 pass.
+- Upstream reviewers on PR 252 asked for a config-space dump and a second look at the IOMMU mapping teardown; step 1 answers the first.
