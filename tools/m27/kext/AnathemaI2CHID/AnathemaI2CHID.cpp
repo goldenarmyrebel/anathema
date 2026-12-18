@@ -684,8 +684,29 @@ class AnathemaI2CHID : public IOService {
         return found;
     }
 
+    // ani2ctrace=1: how late the poll timer fires against the time it was due. If this stays small while the pad's reports come
+    // unevenly (the gaps of 40 to 60 ms in the report log), the unevenness is the pad's; if it grows to ms, it is this thread's.
+    unsigned lateTicks = 0, lateOver2 = 0, lateOver8 = 0;
+    uint64_t lateMaxUs = 0;
+    void noteLateness() {
+        bool traced = false;
+        for (int i = 0; i < count; i++) if (devices[i]->traceID) traced = true;
+        if (!traced || !due) return;
+        uint64_t now = mach_absolute_time(), ns = 0;
+        if (now > due) absolutetime_to_nanoseconds(now - due, &ns);
+        const uint64_t us = ns / 1000;
+        if (us > lateMaxUs) lateMaxUs = us;
+        if (us > 2000) lateOver2++;
+        if (us > 8000) lateOver8++;
+        if (++lateTicks == 1024) {
+            IOLog("AnathemaI2CHID: poll timer, 1024 ticks: later than due by up to %llu us, %u over 2 ms, %u over 8 ms\n",
+                  (unsigned long long)lateMaxUs, lateOver2, lateOver8);
+            lateTicks = lateOver2 = lateOver8 = 0; lateMaxUs = 0;
+        }
+    }
     void poll() {
         if (asleep) return;         // setPowerState starts the timer again
+        noteLateness();
         bool input = false, precision = false;
         for (int i = 0; i < count; i++) if (!devices[i]->interrupt) {
             unsigned n = 0;
