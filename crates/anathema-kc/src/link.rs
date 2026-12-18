@@ -35,6 +35,8 @@ pub struct Config {
     pub drop_personality: Vec<(String, String)>,
     /// (bundle id, key)
     pub set_true: Vec<(String, String)>,
+    /// (bundle id, personality name, key, value): a string property added to that personality
+    pub personality_string: Vec<(String, String, String, String)>,
     /// (old id, new id)
     pub rename: Vec<(String, String)>,
     /// library ids removed from every record's OSBundleLibraries (the kext is left out of the collection)
@@ -143,6 +145,11 @@ fn put64(img: &mut [u8], at: u64, v: u64, what: &str) -> Result<()> {
 fn get64(img: &[u8], at: u64, what: &str) -> Result<u64> {
     let at = at as usize;
     Ok(u64::from_le_bytes(img.get(at..at + 8).ok_or_else(|| anyhow!("{what} at {at:#x} is outside the image"))?.try_into().unwrap()))
+}
+
+fn get32(img: &[u8], at: u64, what: &str) -> Result<u32> {
+    let at = at as usize;
+    Ok(u32::from_le_bytes(img.get(at..at + 4).ok_or_else(|| anyhow!("{what} at {at:#x} is outside the image"))?.try_into().unwrap()))
 }
 
 pub fn link(cfg: &Config) -> Result<Output> {
@@ -383,6 +390,20 @@ pub fn link(cfg: &Config) -> Result<Output> {
             let addr = sc.addr.checked_add(load).ok_or_else(|| anyhow!("{}: section address overflows", e.bid))?;
             put64(&mut x.img, sc.lc as u64 + 32, addr, "section header")?;
         }
+        // the symbol table lived in the __LINKEDIT just dropped. XNU's panic backtrace (panic_print_macho_symbol_name)
+        // still follows LC_SYMTAB from this header to linkedit.vmaddr + stroff - fileoff, i.e. past the image, and
+        // faulted in its %s: every panic with a kext frame nested until the machine reset. Empty, it prints
+        // "<kext> + <offset>" instead.
+        let ncmds = u32::from_le_bytes(x.m.data[16..20].try_into().unwrap());
+        let mut off = 32u64;
+        for _ in 0..ncmds {
+            let (c, s) = (get32(&x.img, off, "load command")?, get32(&x.img, off + 4, "load command")?);
+            if c == 2 {
+                put64(&mut x.img, off + 8, 0, "LC_SYMTAB")?;
+                put64(&mut x.img, off + 16, 0, "LC_SYMTAB")?;
+            }
+            off += s as u64;
+        }
         let flags = x.img.get_mut(24..28).ok_or_else(|| anyhow!("{}: header outside the image", e.bid))?;
         let fl = u32::from_le_bytes(flags[..].try_into().unwrap()) | MH_DYLIB_IN_CACHE;
         flags.copy_from_slice(&fl.to_le_bytes());
@@ -503,6 +524,19 @@ pub fn link(cfg: &Config) -> Result<Output> {
                 for key in ["IOKitPersonalities", "IOKitPersonalities_x86_64"] {
                     if let Some((_, v)) = d.iter_mut().find(|(k, _)| k == key) {
                         dict_remove(dict_mut(v).with_context(|| format!("{key} in {}", e.bid))?, pn);
+                    }
+                }
+            }
+        }
+        for (pb, pn, pk, pv) in &cfg.personality_string {
+            if *pb == e.bid {
+                for key in ["IOKitPersonalities", "IOKitPersonalities_x86_64"] {
+                    if let Some((_, v)) = d.iter_mut().find(|(k, _)| k == key) {
+                        let ps = dict_mut(v).with_context(|| format!("{key} in {}", e.bid))?;
+                        if let Some((_, p)) = ps.iter_mut().find(|(k, _)| k == pn) {
+                            let p = dict_mut(p).with_context(|| format!("{pn} in {key} of {}", e.bid))?;
+                            dict_set(p, pk, Value::Str(pv.clone()));
+                        }
                     }
                 }
             }

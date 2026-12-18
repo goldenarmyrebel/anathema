@@ -38,6 +38,7 @@ extern const char aot_name[] __attribute__((visibility("hidden")));
 
 void aot_enter_c(eframe *f);
 u64 aot_svc_raw(u64 nr, u64 *args, u64 *carry);
+int aot_go_enter(cpu_t *c, u64 *lo, u64 *hi);
 u64 aot_gs_read(u64 slot);
 
 #define ARM_STACK (8ull << 20)
@@ -45,14 +46,36 @@ u64 aot_gs_read(u64 slot);
 static pthread_key_t aot_key;
 static pthread_once_t aot_once = PTHREAD_ONCE_INIT;
 
+/* setjmp records (see aot_setjmp_c) */
+typedef struct sjrec {
+    u64 env;
+    u64 regs[8]; /* aot_setjmp's: rbx rbp r12 r13 r14 r15 rsp rip */
+    u8 *frame;
+    u64 fsize, fcap;
+} sjrec;
+typedef struct sjtab {
+    sjrec *r;
+    u32 n, cap;
+} sjtab;
+
 static void aot_free_cpu(void *p) {
     cpu_t *c = p;
+    if (c->sjtab) {
+        for (u32 i = 0; i < c->sjtab->n; i++) free(c->sjtab->r[i].frame);
+        free(c->sjtab->r);
+        free(c->sjtab);
+    }
     if (c->stack_lo)
         munmap((void *)c->stack_lo, c->stack_hi - c->stack_lo);
-    free(c);
+    free((u8 *)c - CPU_PRE);
 }
 
-static void aot_key_init(void) { pthread_key_create(&aot_key, aot_free_cpu); }
+static int aot_key_ready;
+static void aot_key_init(void) {
+    pthread_key_create(&aot_key, aot_free_cpu);
+    aot_eh_init();
+    __atomic_store_n(&aot_key_ready, 1, __ATOMIC_RELEASE);
+}
 
 /* The serial console is the one place a crash report is always seen: launchd jobs have no stderr, and
  * /tmp/m27aot.log is created by whoever crashes first (often root, mode 0644), so the user agents and
@@ -564,6 +587,40 @@ __attribute__((constructor)) static void aot_loadonly(void) {
     _exit(0);
 }
 
+/* x86 code jumped to the arm bytes of an entry that has no room for a jump, through a pointer link.rs and entries.rs did
+ * not see being made. link.rs wrote `ud2` there: go on in the entry's stub as if the pointer had named it. Any other
+ * SIGILL is a crash. */
+extern const u8 aot_stubs_lo[], aot_stubs_hi[]; /* the entry stubs of this image (main.rs) */
+typedef struct { u32 off, stub; } aot_noroom_ent;
+extern const aot_noroom_ent aot_noroom[];
+extern const u32 aot_nnoroom;
+static void aot_sigill(int sig, siginfo_t *si, void *uc_) {
+    _STRUCT_X86_THREAD_STATE64 *r = &((ucontext_t *)uc_)->uc_mcontext->__ss;
+    u64 off = r->__rip - IMG(0);
+    u32 lo = 0, hi = aot_nnoroom;
+    while (lo < hi) {
+        u32 mid = (lo + hi) / 2;
+        if (aot_noroom[mid].off < off) lo = mid + 1;
+        else hi = mid;
+    }
+    if (lo < aot_nnoroom && aot_noroom[lo].off == off) {
+        static int said;
+        if (!__atomic_exchange_n(&said, 1, __ATOMIC_RELAXED)) {
+            char b[200];
+            int k = aot_put_s(b, 0, sizeof b - 1, "m27aot[");
+            k = aot_put_s(b, aot_put_s(b, k, sizeof b - 1, aot_name), sizeof b - 1, "]: entry a+");
+            k = aot_put_hex(b, k, sizeof b - 1, off);
+            k = aot_put_s(b, k, sizeof b - 1, " reached by its arm address, sent on (slow; not seen at translation)");
+            b[k++] = '\n';
+            aot_crash_line(b, k);
+        }
+        r->__rip = (u64)aot_stubs_lo + aot_noroom[lo].stub;
+        return;
+    }
+    signal(sig, SIG_DFL);
+    aot_crash(sig, si, uc_);
+}
+
 __attribute__((constructor)) static void aot_install_crash(void) {
     struct sigaction sa;
     aot_crash_detail_init();
@@ -589,9 +646,12 @@ __attribute__((constructor)) static void aot_install_crash(void) {
     sigaddset(&sa.sa_mask, SIGABRT);
     sigaction(SIGSEGV, &sa, NULL);
     sigaction(SIGBUS, &sa, NULL);
-    sigaction(SIGILL, &sa, NULL);
     sigaction(SIGTRAP, &sa, NULL);
     sigaction(SIGABRT, &sa, NULL);
+    /* not reset on delivery: it is also how a call through a missed pointer goes on (aot_sigill resets it to crash) */
+    sa.sa_sigaction = aot_sigill;
+    sa.sa_flags = SA_SIGINFO | SA_ONSTACK;
+    sigaction(SIGILL, &sa, NULL);
 }
 
 static void aot_die(void) __attribute__((noreturn));
@@ -606,10 +666,10 @@ cpu_t *aot_cpu(void) {
     if (__builtin_expect(c != NULL, 1))
         return c;
     void *mem = NULL;
-    if (posix_memalign(&mem, 64, sizeof(cpu_t)) != 0)
+    if (posix_memalign(&mem, 64, CPU_PRE + sizeof(cpu_t)) != 0)
         abort();
-    c = mem;
-    memset(c, 0, sizeof *c);
+    memset(mem, 0, CPU_PRE + sizeof(cpu_t));
+    c = (cpu_t *)((u8 *)mem + CPU_PRE); /* CEXC(c) is the word before it */
     void *st = mmap(NULL, ARM_STACK, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
     if (st == MAP_FAILED)
         abort();
@@ -622,9 +682,49 @@ cpu_t *aot_cpu(void) {
     return c;
 }
 
+/* aot_cpu on the way into lifted code, which every callback from x86 code takes: the thread's cpu_t straight from its
+ * TSD slot (what pthread_getspecific reads, %gs:key*8 on x86_64) once the key exists, without pthread_once's call */
+static inline cpu_t *aot_cpu_fast(void) {
+    if (__builtin_expect(__atomic_load_n(&aot_key_ready, __ATOMIC_ACQUIRE), 1)) {
+        cpu_t *c;
+        __asm__("movq %%gs:(,%1,8), %0" : "=r"(c) : "r"((u64)aot_key));
+        if (__builtin_expect(c != NULL, 1)) return c;
+    }
+    return aot_cpu();
+}
+
+/* Stack argument words carried across a call between two translated images, which goes through the
+ * x86_64 convention: arm regs -> x86 regs and stack (xstack_words) -> arm regs and stack (aot_enter_c).
+ * Neither side knows how many words the callee takes, so both copy a generous window. Words past
+ * XSTACK_MAX are still lost; Swift passes a String in two words, so the plain ABI's 16 is far too few. */
+#define XSTACK_MIN 16
+#define XSTACK_MAX 128
+
+/* How many words can be read at p, which should be in [lo, hi): at least XSTACK_MIN (what was always
+ * read), at most XSTACK_MAX, never past hi. */
+static u64 readable_words(u64 p, u64 lo, u64 hi) {
+    if (p < lo || p >= hi) return XSTACK_MIN;
+    u64 n = (hi - p) / 8;
+    return n < XSTACK_MIN ? XSTACK_MIN : n > XSTACK_MAX ? XSTACK_MAX : n;
+}
+
+/* pthread_get_stackaddr_np / pthread_get_stacksize_np asked by translated code about its own thread: the stack that
+ * code runs on is this thread's arm stack (aot_cpu), not the pthread stack. Go's cgo runtime checks that its g0 stack
+ * lies inside these bounds (irbis-zen: "runtime/cgo: bad stack bounds"), and Rust derives its guard page from them.
+ * The arm stack's lowest page is its guard, which pthread does not count either. Another thread is answered by
+ * pthread: its arm stack, if it has one, belongs to code this call does not run on. how: 0 stackaddr (the top),
+ * 1 stacksize. */
+void aot_pthread_stack(cpu_t *c, u64 target, u32 how) {
+    if (!aot_is_entry(target) && c->x[0] == (u64)pthread_self()) {
+        c->x[0] = how ? c->stack_hi - c->stack_lo - 4096 : c->stack_hi;
+        return;
+    }
+    aot_call_generic(c, target);
+}
+
 /* x86 -> arm. Called from aot_enter with the caller's registers in f. */
 void aot_enter_c(eframe *f) {
-    cpu_t *c = aot_cpu();
+    cpu_t *c = aot_cpu_fast();
     u64 save[12];
     for (int i = 0; i < 12; i++)
         save[i] = c->x[19 + i];
@@ -643,18 +743,34 @@ void aot_enter_c(eframe *f) {
     c->x[22] = f->r14;
     for (int i = 0; i < 8; i++)
         c->v[i] = f->xmm[i];
-    u64 sp = (save_sp - 128) & ~15ull;
-    sp -= 128;
-    if (sp < c->stack_lo + 65536) {
+    u64 glo = 0, ghi = 0, go = aot_is_go();
+    if (go && aot_go_enter(c, &glo, &ghi)) goto done; /* a fault handled by the runtime */
+    u64 top = (u64)pthread_get_stackaddr_np(pthread_self());
+    u64 nw = readable_words((u64)&f->rsp[3], top - pthread_get_stacksize_np(pthread_self()), top);
+    u64 sp = (c->sp - 128) & ~15ull;
+    sp = (sp - nw * 8) & ~15ull;
+    if (sp < c->stack_lo + (glo ? 1024 : 65536)) {
         aot_err("m27aot: arm stack overflow in %s\n", aot_name);
         aot_die();
     }
-    memcpy((void *)sp, &f->rsp[3], 128);
+    memcpy((void *)sp, &f->rsp[3], nw * 8);
     c->sp = sp;
     c->x[30] = 0;
     c->depth++;
+    erec er = {c->erec, (u64)f->rsp - 8, save, save_v, save_sp};
+    c->erec = &er;
     f->fn(c, (u32)f->entry);
+    if (go) aot_go_leave(c);
+    c->erec = er.prev;
     c->depth--;
+    if (glo) {
+        c->stack_lo = glo;
+        c->stack_hi = ghi;
+    }
+done:
+    /* an exception that no lifted frame took goes on in the x86 caller: aot_enter resumes it */
+    f->exc = CEXC(c);
+    CEXC(c) = 0;
     f->orax = c->x[0];
     f->ordx = c->x[1];
     f->orcx = c->x[2];
@@ -669,6 +785,106 @@ void aot_enter_c(eframe *f) {
     for (int i = 0; i < 8; i++)
         c->v[8 + i].d[0] = save_v[i];
     c->sp = save_sp;
+}
+
+/* ---- setjmp / longjmp for lifted code ----
+ * aot_setjmp (aot_x86.s) captures the lifted function that called setjmp: its callee-saved registers, rsp, the
+ * return address, and here a copy of its x86 frame, whose spill slots hold what that function keeps across the call
+ * (the compiler that made it did not know the call returns twice). The arm side goes into the arm jmp_buf, 192
+ * bytes, 24 words, which is exactly what it needs: the magic, the signal mask, x19..x29, sp, d8..d15, and the
+ * exception-entry chain and depth, which a longjmp out of a callback (through an x86 qsort, a signal handler)
+ * must take back. The x86 part is in a per-thread table keyed by the jmp_buf's address. longjmp puts both back
+ * and returns from the setjmp call again. A jmp_buf filled by another image's setjmp is not found: fatal. */
+#define SJ_MAGIC 0x31706d6a73373233ull
+enum { SJ_MASK, SJ_PLAIN, SJ_SIG }; /* setjmp/longjmp, _setjmp/_longjmp, sigsetjmp/siglongjmp */
+void aot_sjmp_resume(const u64 *regs) __attribute__((noreturn));
+
+static sjrec *sj_find(sjtab *t, u64 env) {
+    for (u32 i = t->n; i-- > 0;)
+        if (t->r[i].env == env) return &t->r[i];
+    return NULL;
+}
+
+void aot_setjmp_c(cpu_t *c, u32 how, const u64 *regs) {
+    u64 *jb = (u64 *)c->x[0], rsp = regs[6], rbp = regs[1];
+    sjtab *t = c->sjtab;
+    if (!t && !(t = c->sjtab = calloc(1, sizeof *t))) aot_die();
+    sjrec *r = sj_find(t, (u64)jb);
+    if (!r) {
+        /* a record whose frame was deeper on this stack than this one belongs to a function that has returned */
+        u64 top = (u64)pthread_get_stackaddr_np(pthread_self()), bot = top - pthread_get_stacksize_np(pthread_self());
+        u32 k = 0;
+        for (u32 i = 0; i < t->n; i++) {
+            u64 s = t->r[i].regs[6];
+            if (s < rsp && s >= bot && s < top) free(t->r[i].frame);
+            else t->r[k++] = t->r[i];
+        }
+        t->n = k;
+        if (t->n == t->cap) {
+            u32 cap = t->cap ? t->cap * 2 : 16;
+            sjrec *nr = realloc(t->r, cap * sizeof *nr);
+            if (!nr) aot_die();
+            t->r = nr;
+            t->cap = cap;
+        }
+        r = &t->r[t->n++];
+        *r = (sjrec){.env = (u64)jb};
+    }
+    memcpy(r->regs, regs, sizeof r->regs);
+    /* the lifted frame is [rsp, rbp): it keeps a frame pointer */
+    u64 fs = rbp > rsp && rbp - rsp <= (1u << 20) ? rbp - rsp : 0;
+    if (fs > r->fcap) {
+        u8 *f = realloc(r->frame, fs);
+        if (!f) aot_die();
+        r->frame = f;
+        r->fcap = fs;
+    }
+    memcpy(r->frame, (void *)rsp, fs);
+    r->fsize = fs;
+
+    u64 fl = 0;
+    if (how == SJ_MASK || (how == SJ_SIG && (int)c->x[1])) {
+        sigset_t m;
+        pthread_sigmask(SIG_BLOCK, NULL, &m);
+        fl = 1 | (u64)m << 32;
+    }
+    jb[0] = SJ_MAGIC;
+    jb[1] = fl;
+    for (int i = 0; i < 11; i++) jb[2 + i] = c->x[19 + i];
+    jb[13] = c->sp;
+    for (int i = 0; i < 8; i++) jb[14 + i] = c->v[8 + i].d[0];
+    jb[22] = (u64)c->erec;
+    jb[23] = c->depth;
+    c->x[0] = 0;
+}
+
+void aot_longjmp(cpu_t *c, u32 how) __attribute__((noreturn));
+void aot_longjmp(cpu_t *c, u32 how) {
+    u64 *jb = (u64 *)c->x[0];
+    u32 val = (u32)c->x[1];
+    sjrec *r = c->sjtab ? sj_find(c->sjtab, (u64)jb) : NULL;
+    u64 here = (u64)__builtin_frame_address(0);
+    if (!r || jb[0] != SJ_MAGIC || r->regs[6] <= here + 16) {
+        aot_err("m27aot[%s]: longjmp to %p, which no setjmp of this image filled (or its function returned)\n", aot_name,
+                (void *)jb);
+        aot_die();
+    }
+    for (int i = 0; i < 11; i++) c->x[19 + i] = jb[2 + i];
+    c->sp = jb[13];
+    for (int i = 0; i < 8; i++) {
+        c->v[8 + i].d[0] = jb[14 + i];
+        c->v[8 + i].d[1] = 0;
+    }
+    c->erec = (erec *)jb[22];
+    c->depth = jb[23];
+    if (how != SJ_PLAIN && (jb[1] & 1)) {
+        sigset_t m = (sigset_t)(jb[1] >> 32);
+        pthread_sigmask(SIG_SETMASK, &m, NULL);
+    }
+    c->x[0] = val ? val : 1;
+    CEXC(c) = 0;
+    memcpy((void *)r->regs[6], r->frame, r->fsize);
+    aot_sjmp_resume(r->regs);
 }
 
 /* arm -> x86 with no signature knowledge: integer/pointer args in x0..x7 and the arm
@@ -825,15 +1041,21 @@ void aot_chkstk(cpu_t *c) {
 static const aot_fent *aot_lookup(u64 off);
 static void xcall_words(cpu_t *c, u64 target, u64 *st, u64 n);
 
+/* Native x86_64 callees get the 16 words they always did; another translated image gets the window. */
+static u64 xstack_words(cpu_t *c, u64 target) {
+    return target && aot_is_entry(target) ? readable_words(c->sp, c->stack_lo, c->stack_hi) : XSTACK_MIN;
+}
+
 /* aot_call_generic with the call trace on: the same call, logged before and after (kept out of the normal path) */
 static void xcall_words(cpu_t *c, u64 target, u64 *st, u64 n);
 __attribute__((noinline)) static void aot_call_generic_traced(cpu_t *c, u64 target, u64 ret) {
     int traced = trace_call(c, target, ret);
-    u64 st[18];
+    u64 st[2 + XSTACK_MAX];
     st[0] = c->x[6];
     st[1] = c->x[7];
-    memcpy(&st[2], (void *)c->sp, 16 * 8);
-    xcall_words(c, target, st, 18);
+    u64 n = xstack_words(c, target);
+    memcpy(&st[2], (void *)c->sp, n * 8);
+    xcall_words(c, target, st, n + 2);
     if (traced) trace_ret(c, target, ret);
 }
 
@@ -858,11 +1080,25 @@ void aot_call_generic(cpu_t *c, u64 target) {
         aot_call_generic_traced(c, target, (u64)__builtin_return_address(0));
         return;
     }
-    u64 st[18];
+    u64 st[2 + XSTACK_MAX];
     st[0] = c->x[6];
     st[1] = c->x[7];
-    memcpy(&st[2], (void *)c->sp, 16 * 8);
-    xcall_words(c, target, st, 18);
+    u64 n = xstack_words(c, target);
+    memcpy(&st[2], (void *)c->sp, n * 8);
+    xcall_words(c, target, st, n + 2);
+}
+
+/* Whether target is the entry of a lifted function, of this image or of another one m27aot made: the arm entry, patched
+ * to jump to its stub, or the stub itself (`lea r11, [rip + ..]`, see main.rs). */
+int aot_is_entry(u64 target) {
+    const u8 *p = (const u8 *)target;
+    if (p[0] == 0xeb) p += 2 + (i8)p[1];
+    if (p[0] == 0xe9) {
+        i32 d;
+        memcpy(&d, p + 1, 4);
+        p += 5 + d;
+    }
+    return p[0] == 0x4c && p[1] == 0x8d && p[2] == 0x1d;
 }
 
 /* Registers as aot_call_generic; x86 stack words st[0..n). */
@@ -879,7 +1115,12 @@ static void xcall_words(cpu_t *c, u64 target, u64 *st, u64 n) {
     f.target = target;
     for (int i = 0; i < 8; i++)
         f.xmm[i] = c->v[i];
+    f.erec = c->erec;
     aot_xcall(&f);
+    if (__builtin_expect(f.exc != 0, 0)) {
+        CEXC(c) = f.exc; /* the callee threw: nothing was returned, and x21 must stay as it is */
+        return;
+    }
     c->x[0] = f.orax;
     c->x[1] = f.ordx;
     c->x[2] = f.orcx;
@@ -923,15 +1164,111 @@ static const aot_fent *aot_lookup(u64 off) {
     return NULL;
 }
 
-/* The lifted function that starts at arm address addr of this image, if addr is one (an ObjC IMP, say). */
+/* Pointers to an entry with no room for a jump over its 4 arm bytes (entries.rs) point at its entry stub. */
+extern void aot_enter(void), aot_enter_typed(void);
+
+/* The lifted function behind the entry stub at a: `lea r11, [rip + U]; mov r10, entry; jmp aot_enter`, or for a typed
+ * entry `lea r11, [rip + TE]; jmp aot_enter_typed`. */
+static int aot_stub_fn(u64 a, void (**fn)(cpu_t *, u32), u32 *entry) {
+    if (a < (u64)aot_stubs_lo || a >= (u64)aot_stubs_hi) return 0;
+    const u8 *p = (const u8 *)a;
+    i32 d1, d2;
+    if (p[0] != 0x4c || p[1] != 0x8d || p[2] != 0x1d) return 0;
+    memcpy(&d1, p + 3, 4);
+    const u8 *r11 = p + 7 + d1;
+    p += 7;
+    if (p[0] == 0xe9) {
+        memcpy(&d2, p + 1, 4);
+        if (p + 5 + d2 != (const u8 *)aot_enter_typed) return 0;
+        const struct { void (*fn)(cpu_t *, u32); u64 entry; } *te = (const void *)r11; /* head of a tentry */
+        *fn = te->fn;
+        *entry = (u32)te->entry;
+        return 1;
+    }
+    u32 e;
+    if (p[0] == 0x41 && p[1] == 0xba) memcpy(&e, p + 2, 4), p += 6;                      /* mov r10d, imm32 */
+    else if (p[0] == 0x49 && p[1] == 0xc7 && p[2] == 0xc2) memcpy(&e, p + 3, 4), p += 7; /* mov r10, imm32 */
+    else if (p[0] == 0x49 && p[1] == 0xba) memcpy(&e, p + 2, 4), p += 10;                /* mov r10, imm64 */
+    else return 0;
+    if (p[0] != 0xe9) return 0;
+    memcpy(&d2, p + 1, 4);
+    if (p + 5 + d2 != (const u8 *)aot_enter) return 0;
+    *fn = (void (*)(cpu_t *, u32))r11;
+    *entry = e;
+    return 1;
+}
+
+/* The lifted function addr stands for, if it is the arm address of a function of this image (an ObjC IMP, say) or the
+ * stub of one. */
 int aot_find_fn(u64 addr, void (**fn)(cpu_t *, u32), u32 *entry) {
     u64 off = addr - IMG(0);
-    if (off < aot_code_lo || off >= aot_code_hi) return 0;
+    if (off < aot_code_lo || off >= aot_code_hi) return aot_stub_fn(addr, fn, entry);
     const aot_fent *e = aot_lookup(off);
     if (!e) return 0;
     *fn = e->fn;
     *entry = (u32)e->entry;
     return 1;
+}
+
+/* Callbacks that return a struct in memory. SpotlightIndex calls the path filter that mds hands SIPathFilterCreate for a
+ * 32-byte result (seen filled with {flags, 0x1d, 1, 0}): x86 callers pass the result's address as a hidden first
+ * argument (rdi) and take it back in rax, arm64 callers pass it in x8 and the real arguments from x0. Entered
+ * the generic way (rdi -> x0), the filter took the caller's result buffer for its _MDSPathFilter object and mds died in
+ * objc_msgSend (addr 0x18) on every user query (Finder Recents, Finder and Spotlight searches). aot_sret_callbacks
+ * gives the x86 function a native adapter instead of every argument that is a function of this image: rdi goes to
+ * x8, rsi.. to x0.., and rax returns the result address. */
+#define SRET_CB_SLOTS 16
+static struct { u64 addr; void (*fn)(cpu_t *, u32); u32 entry; } sret_cb[SRET_CB_SLOTS];
+static int sret_cb_n;
+static pthread_mutex_t sret_cb_mu = PTHREAD_MUTEX_INITIALIZER;
+static void *sret_cb_call(int k, void *ret, u64 a1, u64 a2, u64 a3, u64 a4, u64 a5, u64 a6, u64 a7, u64 a8) {
+    /* aot_enter_c's frame: x0..x5 from gpr, x6 x7 from rsp[1..2], the arm stack's arguments from rsp[3..], x8 from rax */
+    u64 stk[3 + 16] = {0};
+    stk[1] = a7;
+    stk[2] = a8;
+    eframe f;
+    memset(&f, 0, sizeof f);
+    f.gpr[0] = a1, f.gpr[1] = a2, f.gpr[2] = a3, f.gpr[3] = a4, f.gpr[4] = a5, f.gpr[5] = a6;
+    f.rax = (u64)ret;
+    f.fn = sret_cb[k].fn;
+    f.entry = sret_cb[k].entry;
+    f.rsp = stk;
+    aot_enter_c(&f);
+    if (f.exc) {
+        aot_err("m27aot: an exception left a struct-returning callback of %s\n", aot_name);
+        aot_die();
+    }
+    return ret;
+}
+#define SRET_CB(k) \
+    static void *sret_cb##k(void *r, u64 a1, u64 a2, u64 a3, u64 a4, u64 a5, u64 a6, u64 a7, u64 a8) { \
+        return sret_cb_call(k, r, a1, a2, a3, a4, a5, a6, a7, a8); \
+    }
+SRET_CB(0) SRET_CB(1) SRET_CB(2) SRET_CB(3) SRET_CB(4) SRET_CB(5) SRET_CB(6) SRET_CB(7)
+SRET_CB(8) SRET_CB(9) SRET_CB(10) SRET_CB(11) SRET_CB(12) SRET_CB(13) SRET_CB(14) SRET_CB(15)
+static void *const sret_cb_fns[SRET_CB_SLOTS] = {
+    (void *)sret_cb0, (void *)sret_cb1, (void *)sret_cb2, (void *)sret_cb3, (void *)sret_cb4, (void *)sret_cb5,
+    (void *)sret_cb6, (void *)sret_cb7, (void *)sret_cb8, (void *)sret_cb9, (void *)sret_cb10, (void *)sret_cb11,
+    (void *)sret_cb12, (void *)sret_cb13, (void *)sret_cb14, (void *)sret_cb15};
+
+/* Before a call to an import that registers such callbacks (bridge.rs SRET_CALLBACKS): x0..x7 that are functions of this
+ * image become their adapters. One adapter per function, kept for the process (the callback outlives the call). */
+void aot_sret_callbacks(cpu_t *c) {
+    for (int i = 0; i < 8; i++) {
+        void (*fn)(cpu_t *, u32);
+        u32 entry;
+        if (!c->x[i] || !aot_find_fn(c->x[i], &fn, &entry)) continue;
+        int k;
+        pthread_mutex_lock(&sret_cb_mu);
+        for (k = 0; k < sret_cb_n && sret_cb[k].addr != c->x[i]; k++) {}
+        if (k == sret_cb_n && k < SRET_CB_SLOTS) {
+            sret_cb[k].addr = c->x[i], sret_cb[k].fn = fn, sret_cb[k].entry = entry;
+            sret_cb_n++;
+        }
+        pthread_mutex_unlock(&sret_cb_mu);
+        if (k < SRET_CB_SLOTS) c->x[i] = (u64)sret_cb_fns[k];
+        else aot_err("m27aot: %s: more than %d struct-returning callbacks; x%d left as it is\n", aot_name, SRET_CB_SLOTS, i);
+    }
 }
 
 /* Typed C signatures for calls through function pointers (dlsym results): the bridge file emits
@@ -985,12 +1322,60 @@ static csig_cache *icsig_for(u64 target, int *swift) {
     return k ? &aot_icsig_cc[k - 1] : NULL;
 }
 
+/* {offset from the image base, end} of this image's thread-local variable descriptors (__thread_vars) */
+extern const u64 aot_tlv_sect[2] __attribute__((visibility("hidden")));
+
+/* A call to a thread-local variable's getter: x0 is one of this image's descriptors and the target is the thunk dyld
+ * put in it (x86 tlv_get_addr). Darwin's convention for it keeps every register but x0, and callers rely on that:
+ * LLVM's machine outliner turns `ldr x9, [x0]; blr x9` into `bl fragment` with the fragment `ldr x9, [x0]; br x9`,
+ * which the lifter cannot tell from any other call through a pointer, and the caller reads x1 after it (KeyEcho).
+ * The generic x86 call would write rdx, rcx, r8 and r12 back into x1, x2, x3 and x21. Checked here, at run time, so
+ * every shape gets it: whichever register the outliner picks, a fragment shared by many callers, a tail call or a
+ * call. The inline `ldr x8, [desc]; blr x8` bound to __tlv_bootstrap goes to aot_tlv through its bridge. */
+static inline int tlv_call(cpu_t *c, u64 target) {
+    u64 d = c->x[0] - IMG(0);
+    return d >= aot_tlv_sect[0] && d < aot_tlv_sect[1] && target == *(const u64 *)c->x[0];
+}
+
+/* A message send through a pointer to objc_msgSend, objc_msgSendSuper2 or objc_msgSendSuper (the Rust `objc` crate's
+ * objc_exception::try calls the function it was handed: `ldr x8, [x8]; ...; blr x8`). Taken as a plain C call, a method
+ * returning a struct in memory on x86_64 (an NSRect) got self in rdi where x86 objc_msgSend_stret wants the result
+ * pointer (GitLight: SIGSEGV at 0 in NSViewGetVisibleRect). aot_msgsend types it by the method as a direct call is. */
+void aot_msgsend(cpu_t *c, u64 target, u64 stret_target, int sup);
+static int msgsend_call(cpu_t *c, u64 target) {
+    static struct { const char *name, *stret; int sup; u64 fn, st; } s[] = {
+        { "objc_msgSend", "objc_msgSend_stret", 0, 0, 0 },
+        { "objc_msgSendSuper2", "objc_msgSendSuper2_stret", 1, 0, 0 },
+        { "objc_msgSendSuper", "objc_msgSendSuper_stret", 2, 0, 0 },
+    };
+    static int ready;
+    if (!__atomic_load_n(&ready, __ATOMIC_ACQUIRE)) {
+        /* racing threads find the same addresses */
+        for (unsigned i = 0; i < sizeof s / sizeof s[0]; i++) {
+            s[i].fn = (u64)dlsym(RTLD_DEFAULT, s[i].name);
+            s[i].st = (u64)dlsym(RTLD_DEFAULT, s[i].stret);
+        }
+        __atomic_store_n(&ready, 1, __ATOMIC_RELEASE);
+    }
+    for (unsigned i = 0; i < sizeof s / sizeof s[0]; i++)
+        if (target == s[i].fn && target) {
+            aot_msgsend(c, target, s[i].st, s[i].sup);
+            return 1;
+        }
+    return 0;
+}
+
 void aot_icall(cpu_t *c, u64 target) {
     u64 off = target - IMG(0);
     if (off >= aot_code_lo && off < aot_code_hi) {
         const aot_fent *e = aot_lookup(off);
         if (e) {
             e->fn(c, (u32)e->entry);
+            return;
+        }
+        if (aot_is_go()) { /* a saved return site (gobuf.pc): resumed by a frame above, or dispatched by the entry */
+            CJMP(c) = target;
+            CEXC(c) = AOT_JUMP;
             return;
         }
         aot_err("m27aot[%s]: indirect branch to 0x%llx (arm 0x%llx) is not a known function start\n", aot_name,
@@ -1001,6 +1386,17 @@ void aot_icall(cpu_t *c, u64 target) {
         aot_err("m27aot[%s]: call through NULL, lr=arm+0x%llx\n", aot_name, (unsigned long long)(c->x[30] - IMG(0)));
         aot_die();
     }
+    if (tlv_call(c, target)) {
+        aot_tlv(c);
+        return;
+    }
+    void (*fn)(cpu_t *, u32);
+    u32 entry;
+    if (aot_stub_fn(target, &fn, &entry)) { /* a function of this image that has no room for a jump */
+        fn(c, entry);
+        return;
+    }
+    if (msgsend_call(c, target)) return;
     if (aot_regarg_call(c, target)) return;
     int sw;
     csig_cache *cc = icsig_for(target, &sw);
@@ -1012,14 +1408,22 @@ void aot_icall(cpu_t *c, u64 target) {
 }
 
 /* aot_icall for a call site that set x8 to a stack buffer just before (see Lifter::sret_indirect).
- * Arm callees of this image read x8 themselves. An x86 C/C++ callee returning a struct in memory
+ * Arm callees, of this image or of another translated one (KeePassXC: QtGui calling a QtWidgets virtual that returns a
+ * QStringList), read x8 themselves. An x86 C/C++ callee returning a struct in memory
  * takes the buffer as a hidden first argument instead, so shift x0..x6 up and put x8 in x0. Swift
  * callees keep the indirect result in rax (x8 -> rax in the bridge), so they are left alone. A callee
  * with a known C signature is marshalled by it instead (aot_call_csig does its own x8 handling). */
 void aot_icall_sret(cpu_t *c, u64 target) {
     u64 off = target - IMG(0);
-    if ((off >= aot_code_lo && off < aot_code_hi) || target == 0) {
+    if ((off >= aot_code_lo && off < aot_code_hi) || target == 0 || tlv_call(c, target)) {
         aot_icall(c, target);
+        return;
+    }
+    if (msgsend_call(c, target)) return;
+    void (*fn)(cpu_t *, u32);
+    u32 entry;
+    if (aot_stub_fn(target, &fn, &entry)) { /* a function of this image that has no room for a jump */
+        fn(c, entry);
         return;
     }
     if (aot_regarg_call(c, target)) return;
@@ -1029,7 +1433,8 @@ void aot_icall_sret(cpu_t *c, u64 target) {
         aot_call_csig(c, target, cc);
         return;
     }
-    if (!sw) {
+    /* a function of another translated image is arm code too: it reads x8 itself, through aot_enter (rax) */
+    if (!sw && !aot_is_entry(target)) {
         for (int k = 7; k > 0; k--) c->x[k] = c->x[k - 1];
         c->x[0] = c->x[8];
     }
@@ -1049,6 +1454,174 @@ void aot_unsup(cpu_t *c, u64 pc, u32 word, const char *what) {
     aot_err("m27aot[%s]: unsupported instruction %08x (%s) at arm 0x%llx\n", aot_name, word, what, (unsigned long long)pc);
     aot_dump(c);
     aot_die();
+}
+
+/* ---------- Go programs (aot.h: AOT_JUMP, CJMP, AOT_RESUME) ---------- */
+
+/* An image with Go's build info section (as Program::go decides it when translating). */
+int aot_is_go(void) {
+    static int go = -1;
+    int g = __atomic_load_n(&go, __ATOMIC_RELAXED);
+    if (g >= 0) return g;
+    g = 0;
+    const u8 *h = (const u8 *)IMG(0), *lc = h + 32;
+    u32 ncmds = *(const u32 *)(h + 16);
+    for (u32 i = 0; i < ncmds; i++) {
+        u32 cmd = *(const u32 *)lc, size = *(const u32 *)(lc + 4);
+        if (cmd == 0x19) { /* LC_SEGMENT_64: sections of 80 bytes after 72 */
+            u32 nsects = *(const u32 *)(lc + 64);
+            for (u32 k = 0; k < nsects; k++)
+                if (!strncmp((const char *)lc + 72 + 80 * k, "__go_buildinfo", 16)) g = 1;
+        }
+        lc += size;
+    }
+    __atomic_store_n(&go, g, __ATOMIC_RELAXED);
+    return g;
+}
+
+void aot_bad_resume(cpu_t *c) {
+    aot_err("m27aot[%s]: branch to arm 0x%llx: not a function start or the return site of a call\n", aot_name,
+            (unsigned long long)(CJMP(c) - IMG(0)));
+    aot_die();
+}
+
+/* Run what a pending jump or a `ret` to a pc with no native frame left asks for: the function at the pc, or its unit
+ * entered at AOT_RESUME (which continues at the return site in CJMP). */
+static void go_dispatch(cpu_t *c, u64 t) {
+    u64 off = t - IMG(0);
+    if (off < aot_code_lo || off >= aot_code_hi) { /* outside the image: an import, an x86 address */
+        aot_icall(c, t);
+        return;
+    }
+    u64 lo = 0, hi = aot_nftab; /* the last function start at or before the pc: its unit holds the pc */
+    while (lo < hi) {
+        u64 mid = (lo + hi) / 2;
+        if (aot_ftab[mid].off <= off) lo = mid + 1;
+        else hi = mid;
+    }
+    if (!lo) {
+        CJMP(c) = t;
+        aot_bad_resume(c);
+    }
+    const aot_fent *e = &aot_ftab[lo - 1];
+    if (e->off == off) {
+        e->fn(c, (u32)e->entry);
+        return;
+    }
+    CJMP(c) = t;
+    e->fn(c, AOT_RESUME);
+}
+
+/* What an x86 -> arm entry does after its function returned, in a Go program: the pending jumps that no frame took,
+ * and `ret`s to pcs whose frames are gone (x30 is not the 0 the entry set), until one returns to the entry. */
+static void go_trampoline(cpu_t *c) {
+    for (;;) {
+        u64 t;
+        if (CEXC(c) == AOT_JUMP) {
+            t = CJMP(c);
+            CEXC(c) = 0;
+        } else if (!CEXC(c) && c->x[30]) {
+            t = c->x[30];
+        } else {
+            return;
+        }
+        go_dispatch(c, t);
+    }
+}
+
+extern char ***_NSGetArgv(void);
+extern int *_NSGetArgc(void);
+extern char ***_NSGetEnviron(void);
+
+/* GODEBUG=asyncpreemptoff=1 unless the user set asyncpreemptoff. Go's SIGURG handler (translated) reads the x86
+ * signal context as an arm one: it cannot redirect a goroutine to asyncPreempt, so Go falls back to cooperative
+ * preemption, and turning it off says so up front. Go reads its environment after argv (argv[argc + 1]...), and the
+ * executable path from the apple strings after that, so main gets a copy of the block with GODEBUG set. */
+static void go_env(cpu_t *c) {
+    static int done;
+    if (__atomic_exchange_n(&done, 1, __ATOMIC_RELAXED)) return;
+    char **argv = (char **)c->x[1];
+    int argc = (int)c->x[0];
+    if (!argv || argv != *_NSGetArgv() || argc != *_NSGetArgc()) {
+        done = 0; /* not main: a constructor or a thread came first */
+        return;
+    }
+    char **envp = argv + argc + 1, **apple = envp;
+    while (*apple) apple++;
+    apple++;
+    int nenv = (int)(apple - 1 - envp), napple = 0;
+    while (apple[napple]) napple++;
+    int gd = -1;
+    for (int i = 0; i < nenv; i++)
+        if (!strncmp(envp[i], "GODEBUG=", 8)) gd = i;
+    if (gd >= 0 && strstr(envp[gd], "asyncpreemptoff=")) return; /* the user's choice */
+    char **nb = malloc(sizeof(char *) * (argc + 1 + nenv + 2 + napple + 1));
+    if (!nb) return;
+    memcpy(nb, argv, sizeof(char *) * (argc + 1));
+    char **ne = nb + argc + 1;
+    memcpy(ne, envp, sizeof(char *) * nenv);
+    const char *add = "asyncpreemptoff=1";
+    if (gd >= 0) {
+        size_t n = strlen(envp[gd]);
+        char *v = malloc(n + 2 + strlen(add));
+        if (!v) return;
+        memcpy(v, envp[gd], n);
+        v[n] = envp[gd][n - 1] == '=' ? 0 : ',';
+        v[n + 1] = 0;
+        strcat(v, add);
+        ne[gd] = v;
+        ne[nenv] = NULL;
+    } else {
+        ne[nenv] = (char *)"GODEBUG=asyncpreemptoff=1";
+        ne[++nenv] = NULL;
+    }
+    memcpy(ne + nenv + 1, apple, sizeof(char *) * (napple + 1));
+    c->x[1] = (u64)nb;
+    c->x[2] = (u64)ne;
+}
+
+#ifndef SS_ONSTACK
+#define SS_ONSTACK 0x0001
+#endif
+/* Before a Go program's x86 -> arm entry: a signal delivered on the thread's signal stack (Go's gsignal stack, set
+ * with sigaltstack and SA_ONSTACK) runs its arm handler there too. Go's sigtrampgo checks that its sp is on that
+ * stack and throws "non-Go code set up signal handler without SA_ONSTACK flag" otherwise. The arm frames take the lower
+ * half of it (x86 frames grow down from where the kernel put them, near the top), and the stack bounds follow for the
+ * time of the call. *lo, *hi: the bounds to restore after (0 when unchanged). Also GODEBUG for main.
+ * A fault of translated code (SIGSEGV, SIGBUS, SIGILL, SIGFPE, SIGTRAP not sent by kill) is not given to Go's handler:
+ * it would read the x86 signal context as an arm one, find no pc of its own and hang in a traceback of garbage (Zen:
+ * "SIGSEGV ... PC=0x0", then 99% CPU). The runtime's crash report names the arm caller and the process ends; a Go
+ * panic for a nil dereference cannot be made from a translated context anyway. Returns 1 when the entry is done. */
+int aot_go_enter(cpu_t *c, u64 *lo, u64 *hi) {
+    *lo = *hi = 0;
+    go_env(c);
+    stack_t ss;
+    u64 here = (u64)__builtin_frame_address(0);
+    if (sigaltstack(NULL, &ss) || !(ss.ss_flags & SS_ONSTACK)) return 0;
+    u64 b = (u64)ss.ss_sp, e = b + ss.ss_size;
+    if (here < b || here >= e) return 0; /* not a signal handler's entry */
+    int sig = (int)c->x[0];
+    siginfo_t *si = (siginfo_t *)c->x[1];
+    if ((sig == SIGSEGV || sig == SIGBUS || sig == SIGILL || sig == 8 /* SIGFPE */ || sig == SIGTRAP) && si && c->x[2] &&
+        si->si_code != 0x10001 /* SI_USER */) {
+        if (sig == SIGILL) aot_sigill(sig, si, (void *)c->x[2]); /* an entry without room goes on; else a crash */
+        else {
+            signal(sig, SIG_DFL);
+            aot_crash(sig, si, (void *)c->x[2]);
+        }
+        return 1;
+    }
+    if (c->sp >= b && c->sp < e) return 0; /* the arm frames already are on it */
+    *lo = c->stack_lo;
+    *hi = c->stack_hi;
+    c->stack_lo = b;
+    c->stack_hi = b + ss.ss_size / 2;
+    c->sp = (c->stack_hi - 64) & ~15ull;
+    return 0;
+}
+
+void aot_go_leave(cpu_t *c) {
+    go_trampoline(c);
 }
 
 void aot_bad_branch(cpu_t *c, u64 pc, u64 target) {
@@ -1071,10 +1644,12 @@ void aot_brk(cpu_t *c, u64 pc, u32 imm) {
 }
 
 /* arm64 Darwin svc #0x80: x16 = number (negative = mach trap), carry set on error. */
+int aot_jit_svc(cpu_t *c, i64 n, u64 *carry);
 u32 aot_svc(cpu_t *c) {
     i64 n = (i64)c->x[16];
     u64 nr = n < 0 ? (0x1000000ull | (u64)(-n)) : (0x2000000ull | (u64)n);
     u64 carry = 0;
+    if (aot_jit_svc(c, n, &carry)) return (u32)carry;
     u64 r = aot_svc_raw(nr, &c->x[0], &carry);
     c->x[0] = r;
     return (u32)carry;
@@ -1101,6 +1676,11 @@ u64 aot_tsd_base(void) {
 
 u64 aot_cntvct(void) { return mach_absolute_time(); }
 u64 aot_cntfrq(void) { return 1000000000ull; }
+/* aot.h's inline FP helpers as functions, for m27aot's Cranelift backend (it cannot inline C) */
+u64 aot_x_frecpe(u64 x, u32 n) { return aot_frecpe(x, (int)n); }
+u64 aot_x_frsqrte(u64 x, u32 n) { return aot_frsqrte(x, (int)n); }
+double aot_x_h2f(u32 h) { return H2F((u16)h); }
+u32 aot_x_d2h(double d) { return D2H(d); }
 const u32 aot_cp_zero = 0;
 
 void aot_dczva(u64 a) { memset((void *)(a & ~63ull), 0, 64); }
@@ -1130,6 +1710,12 @@ u64 aot_pacga(u64 a, u64 b) {
  * copy up to and including the first zero word (never past the arm stack, at most VAINT_MAXW words). */
 #define VAINT_MAXW 1024
 void aot_call_vaint(cpu_t *c, u64 target, u32 nfixed) {
+    /* a callee that was translated too (a library the app brings, translated beside it) is arm code: it reads the
+     * variadic part from the arm stack, where the caller left it */
+    if (aot_is_entry(target)) {
+        aot_call_generic(c, target);
+        return;
+    }
     u64 sp = c->sp;
     for (u32 i = nfixed; i < 8; i++)
         c->x[i] = M64(sp + 8 * (i - nfixed));
@@ -1310,7 +1896,7 @@ void aot_crypto(cpu_t *c, u32 op, u32 rd, u32 rn, u32 rm) {
     c->v[rd] = d;
 }
 
-/* ---- rare vector forms, interpreted: the decoder emits VInterp for exactly these ---- */
+/* ---- rare vector forms, interpreted: the decoder emits VInterp for these ---- */
 static i64 vget_s(const v128 *v, int size, int i) {
     switch (size) { case 0: return (i8)v->b[i]; case 1: return (i16)v->h[i]; case 2: return (i32)v->s[i]; default: return (i64)v->d[i]; }
 }
@@ -1335,55 +1921,507 @@ static u64 vsat_u(int nb, __int128 v, int *qc) {
 }
 /* shift a value (as a wide integer) by a signed amount, rounding right shifts if asked */
 static __int128 vshift(__int128 x, int sh, int rnd) {
-    if (sh >= 0) { if (sh > 100) sh = 100; return x * ((__int128)1 << sh); }
+    /* x has 65 bits at most. From 64 on every bit of the result is 0 and anything but 0 saturates. */
+    if (sh >= 64) return x == 0 ? 0 : x > 0 ? (__int128)1 << 126 : -((__int128)1 << 126);
+    if (sh >= 0) return x * ((__int128)1 << sh);
     sh = -sh;
     if (sh > 100) sh = 100;
     if (rnd) x += (__int128)1 << (sh - 1);
     return x >> sh;
 }
 
+/* ---- the rest of Advanced SIMD, interpreted ----
+ * Everything the decoder sends here as VInterp that the older forms below do not cover: saturating, widening and
+ * narrowing forms, "by element" forms, half precision, scalar forms. One lane at a time on raw bits, following the Arm
+ * ARM pseudocode with FPCR at its default (round to nearest, no flush to zero, no default NaN, AHP 0).
+ * Checked against qemu-aarch64 for every encoding: tests/neon_sweep.py. es is log2 of the element's bytes. */
+#define ESBITS(es) (8 << (es))
+
+static u64 fp_default(int es) { return es == 1 ? 0x7e00 : es == 2 ? 0x7fc00000 : 0x7ff8000000000000ull; }
+static u64 fp_sign(int es) { return 1ull << (ESBITS(es) - 1); }
+static u64 fp_inf(int es) { return es == 1 ? 0x7c00 : es == 2 ? 0x7f800000 : 0x7ff0000000000000ull; }
+static u64 fp_quiet(int es) { return fp_default(es) & ~fp_inf(es); }
+static int fp_isnan(int es, u64 x) { return (x & ~fp_sign(es)) > fp_inf(es); }
+static int fp_isinf(int es, u64 x) { return (x & ~fp_sign(es)) == fp_inf(es); }
+static int fp_iszero(int es, u64 x) { return !(x & ~fp_sign(es)); }
+/* FPProcessNaNs: the first signalling NaN, else the first quiet one, quieted. 0 if there is none. */
+static u64 fp_nans(int es, const u64 *o, int n) {
+    for (int i = 0; i < n; i++) if (fp_isnan(es, o[i]) && !(o[i] & fp_quiet(es))) return o[i] | fp_quiet(es);
+    for (int i = 0; i < n; i++) if (fp_isnan(es, o[i])) return o[i];
+    return 0;
+}
+static double fp_get(int es, u64 x) {
+    union { u32 u; float f; } s = { (u32)x };
+    union { u64 u; double d; } d = { x };
+    return es == 1 ? H2F((u16)x) : es == 2 ? s.f : d.d;
+}
+static u64 fp_put(int es, double v) {
+    union { float f; u32 u; } s;
+    union { double d; u64 u; } d = { v };
+    if (v != v) return fp_default(es);
+    if (es == 1) return D2H(v);
+    if (es == 3) return d.u;
+    s.f = (float)v;
+    return s.u;
+}
+/* a + b rounded to odd: safe to round once more to a format half as wide or less */
+static double fp_add_odd(double a, double b) {
+    union { double d; u64 u; } s = { a + b };
+    double bb = s.d - a, err = (a - (s.d - bb)) + (b - bb);
+    if (err != 0 && err == err && fabs(s.d) < INFINITY && s.d != 0) {
+        if ((err < 0) != (s.d < 0)) s.u--; /* rounded away from zero: step back */
+        s.u |= 1;
+    }
+    return s.d;
+}
+/* acc + a * b, rounded once */
+static u64 fp_fma(int es, u64 acc, u64 a, u64 b) {
+    u64 o[3] = { acc, a, b }, nan = fp_nans(es, o, 3);
+    int bad = (fp_isinf(es, a) && fp_iszero(es, b)) || (fp_iszero(es, a) && fp_isinf(es, b));
+    if (bad && fp_isnan(es, acc) && (acc & fp_quiet(es))) return fp_default(es);
+    if (nan) return nan;
+    double x = fp_get(es, a), y = fp_get(es, b), z = fp_get(es, acc);
+    if (es == 1) return fp_put(1, fp_add_odd(x * y, z));
+    return fp_put(es, es == 2 ? __builtin_fmaf((float)x, (float)y, (float)z) : __builtin_fma(x, y, z));
+}
+enum { F_ADD, F_SUB, F_MUL, F_DIV, F_MULX, F_MAX, F_MIN, F_MAXNM, F_MINNM, F_ABD, F_RECPS, F_RSQRTS };
+static u64 fp_2(int es, int op, u64 a, u64 b) {
+    u64 sg = fp_sign(es);
+    if (op == F_RECPS || op == F_RSQRTS) a ^= sg;
+    if (op == F_MAXNM || op == F_MINNM) {
+        /* a quiet NaN loses against a number */
+        u64 low = fp_inf(es) | (op == F_MAXNM ? sg : 0);
+        int qa = fp_isnan(es, a) && (a & fp_quiet(es)), qb = fp_isnan(es, b) && (b & fp_quiet(es));
+        if (qa && !fp_isnan(es, b)) a = low;
+        else if (qb && !fp_isnan(es, a)) b = low;
+        op = op == F_MAXNM ? F_MAX : F_MIN;
+    }
+    if (op == F_ABD) return fp_2(es, F_SUB, a, b) & ~sg; /* a NaN loses its sign too */
+    u64 o[2] = { a, b }, nan = fp_nans(es, o, 2);
+    if (nan) return nan;
+    double x = fp_get(es, a), y = fp_get(es, b);
+    int inf0 = (fp_isinf(es, a) && fp_iszero(es, b)) || (fp_iszero(es, a) && fp_isinf(es, b));
+    switch (op) {
+    case F_MAX: return x > y ? a : x < y ? b : a & b; /* +0 over -0 */
+    case F_MIN: return x < y ? a : x > y ? b : a | b;
+    case F_MULX: if (inf0) return fp_put(es, 2.0) | ((a ^ b) & sg); /* fallthrough */
+    case F_MUL: return fp_put(es, es == 2 ? (float)x * (float)y : x * y);
+    case F_ADD: return fp_put(es, es == 2 ? (float)x + (float)y : x + y);
+    case F_SUB: return fp_put(es, es == 2 ? (float)x - (float)y : x - y);
+    case F_DIV: return fp_put(es, es == 2 ? (float)x / (float)y : x / y);
+    case F_RECPS:
+        if (inf0) return fp_put(es, 2.0);
+        return es == 1 ? fp_put(1, fp_add_odd(x * y, 2.0)) : es == 2 ? fp_put(2, __builtin_fmaf((float)x, (float)y, 2.0f)) : fp_put(3, __builtin_fma(x, y, 2.0));
+    default:
+        if (inf0) return fp_put(es, 1.5);
+        if (es == 1) return fp_put(1, fp_add_odd(x * y, 3.0) * 0.5);
+        return fp_put(es, es == 2 ? FRSQRTSf((float)-x, (float)y) : FRSQRTS(-x, y));
+    }
+}
+/* round to an integral value; mode 0 to even, 1 up, 2 down, 3 to zero, 4 to nearest with ties away */
+static double fp_round(double x, int mode) {
+    return mode == 0 ? __builtin_roundeven(x) : mode == 1 ? ceil(x) : mode == 2 ? floor(x) : mode == 3 ? trunc(x) : round(x);
+}
+/* to a saturated integer of nb bits */
+static u64 fp_toint(double x, int nb, int uns) {
+    if (x != x) return 0;
+    if (nb == 64) return uns ? FCVTZU64(x) : FCVTZS64(x);
+    double mx = uns ? ldexp(1, nb) - 1 : ldexp(1, nb - 1) - 1, mn = uns ? 0 : -ldexp(1, nb - 1);
+    return (u64)(i64)(x > mx ? mx : x < mn ? mn : x);
+}
+static u64 fp_fromint(int es, u64 v, int uns, int fbits) {
+    int nb = ESBITS(es);
+    if (uns) v &= ~0ull >> (64 - nb); else v = (u64)((i64)(v << (64 - nb)) >> (64 - nb));
+    return fp_put(es, ldexp(uns ? (double)v : (double)(i64)v, -fbits));
+}
+/* FPRecipEstimate and FPRSqrtEstimate for half precision (aot_frecpe and aot_frsqrte do the others) */
+static u64 fp_recpe(int es, u64 x) {
+    if (es > 1) return es == 2 ? FRECPE32((u32)x) : FRECPE64(x);
+    u64 s = x & 0x8000;
+    int e = (int)(x >> 10) & 31, f = (int)x & 0x3ff;
+    if (e == 31) return f ? x | 0x200 : s;
+    if (!e && f < 0x100) return s | 0x7c00; /* 0, or too small: the result overflows */
+    if (!e) { e = f & 0x200 ? 0 : -1; f = (f << (f & 0x200 ? 1 : 2)) & 0x3ff; }
+    u64 est = aot_recip_est9(0x100 | (f >> 2)) & 0xff;
+    int re = 29 - e;
+    u64 rf = est << 2;
+    if (re == 0) rf = 0x200 | rf >> 1;
+    else if (re == -1) { rf = 0x100 | rf >> 2; re = 0; }
+    return s | (u64)re << 10 | rf;
+}
+static u64 fp_rsqrte(int es, u64 x) {
+    if (es > 1) return es == 2 ? FRSQRTE32((u32)x) : FRSQRTE64(x);
+    int e = (int)(x >> 10) & 31, f = (int)x & 0x3ff;
+    if (e == 31 && f) return x | 0x200;
+    if (!(x & 0x7fff)) return x | 0x7c00;
+    if (x & 0x8000) return 0x7e00;
+    if (e == 31) return 0;
+    if (!e) { while (!(f & 0x200)) { f = (f << 1) & 0x3ff; e--; } f = (f << 1) & 0x3ff; }
+    u64 est = aot_rsqrt_est9(e & 1 ? 0x80 | (f >> 3) : 0x100 | (f >> 2)) & 0xff;
+    int num = 44 - e;
+    return (u64)(num / 2) << 10 | est << 2;
+}
+/* FP one-operand forms, by the U:a:opcode of "two-register miscellaneous". Returns 0 if op is not one. */
+static int fp_1(int es, int u, int a, int opc, u64 x, u64 *out) {
+    int nb = ESBITS(es);
+    double v = fp_get(es, x);
+    u64 nan = fp_nans(es, &x, 1), ones = ~0ull;
+    switch (opc) {
+    case 0x0c: *out = (a && (u ? v >= 0 : v > 0)) ? ones : 0; return a;
+    case 0x0d: *out = (a && (u ? v <= 0 : v == 0)) ? ones : 0; return a;
+    case 0x0e: *out = v < 0 ? ones : 0; return a && !u;
+    case 0x0f: *out = u ? x ^ fp_sign(es) : x & ~fp_sign(es); return a;
+    case 0x18: case 0x19: {
+        int m = opc == 0x18 ? (u ? (a ? -1 : 4) : a) : u ? 0 : (a ? 3 : 2); /* N P A . / M Z X I */
+        if (m < 0) return 0;
+        *out = nan ? nan : fp_isinf(es, x) ? x : fp_put(es, fp_round(v, m)) | (x & fp_sign(es));
+        return 1;
+    }
+    case 0x1a: case 0x1b: *out = fp_toint(fp_round(v, opc == 0x1a ? a : a ? 3 : 2), nb, u); return 1; /* N P / M Z */
+    case 0x1c: if (a) return 0; *out = fp_toint(fp_round(v, 4), nb, u); return 1;
+    case 0x1d:
+        if (!a) *out = fp_fromint(es, x, u, 0);
+        else *out = u ? fp_rsqrte(es, x) : fp_recpe(es, x);
+        return 1;
+    case 0x1e: case 0x1f:
+        if (opc == 0x1f && u && a) { /* FSQRT */
+            *out = nan ? nan : v < 0 ? fp_default(es) : es == 2 ? fp_put(2, sqrtf((float)v)) : fp_put(es, sqrt(v));
+            return 1;
+        }
+        if (es > 1 && !a) { /* FRINT32Z/X, FRINT64Z/X */
+            double lim = opc == 0x1e ? 0x1p31 : 0x1p63, r = fp_round(v, u ? 0 : 3);
+            *out = !(r >= -lim && r < lim) ? fp_put(es, -lim) : fp_put(es, r) | (x & fp_sign(es));
+            return 1;
+        }
+        return 0;
+    default: return 0;
+    }
+}
+/* double to single, rounded to odd (FCVTXN) */
+static u64 fp_xtn_odd(u64 x) {
+    if (fp_isnan(3, x)) return (x >> 32 & 0x80000000) | 0x7fc00000 | (x >> 29 & 0x3fffff);
+    double v = fp_get(3, x);
+    union { float f; u32 u; } s = { (float)v };
+    if (fp_isinf(3, x)) return s.u;
+    if ((double)s.f != v) {
+        if (fabs((double)s.f) > fabs(v)) s.u--;
+        s.u |= 1;
+    }
+    return s.u;
+}
+
+/* integers */
+static __int128 vsx(u64 v, int nb) { return (i64)(v << (64 - nb)) >> (64 - nb); }
+static u64 vsqdmulh(i64 a, i64 b, int nb, int rnd, int *qc) {
+    __int128 p = 2 * (__int128)a * b;
+    if (rnd) p += (__int128)1 << (nb - 1);
+    return vsat_s(nb, p >> nb, qc);
+}
+static u64 vsqrdmlah(i64 acc, i64 a, i64 b, int nb, int sub, int *qc) {
+    __int128 p = 2 * (__int128)a * b;
+    p = ((__int128)acc << nb) + (sub ? -p : p) + ((__int128)1 << (nb - 1));
+    return vsat_s(nb, p >> nb, qc);
+}
+/* SQDMULL (op 0), SQDMLAL (1), SQDMLSL (2): nb is the narrow width */
+static u64 vsqdmull(i64 acc, i64 a, i64 b, int nb, int op, int *qc) {
+    i64 p = (i64)vsat_s(2 * nb, 2 * (__int128)a * b, qc);
+    return op == 0 ? (u64)p : vsat_s(2 * nb, (__int128)acc + (op == 1 ? p : -(__int128)p), qc);
+}
+static u64 fp_widen(u64 h) { /* half to single, NaNs included */
+    if (fp_isnan(1, h)) return (h & 0x8000) << 16 | 0x7fc00000 | (h & 0x1ff) << 13;
+    return fp_put(2, H2F((u16)h));
+}
+/* FMLAL / FMLSL: half by half, added to single */
+static u64 fp_fmlal(u64 acc, u64 a, u64 b, int sub) {
+    u64 o[2] = { a ^ (sub ? 0x8000 : 0), b };
+    int bad = (fp_isinf(1, a) && fp_iszero(1, b)) || (fp_iszero(1, a) && fp_isinf(1, b));
+    int snan = (fp_isnan(1, a) && !(a & 0x200)) || (fp_isnan(1, b) && !(b & 0x200)), asn = fp_isnan(2, acc) && !(acc & 0x400000);
+    if (bad && fp_isnan(2, acc) && !asn) return fp_default(2);
+    if (asn) return acc | 0x400000;
+    if (snan) return fp_widen(fp_nans(1, o, 2));
+    return fp_fma(2, acc, fp_widen(o[0]), fp_widen(o[1]));
+}
+
+static int vsimd(cpu_t *c, u32 w) {
+    u32 rd = VBITS(w, 4, 0), rn = VBITS(w, 9, 5), rm = VBITS(w, 20, 16);
+    int scalar = VBITS(w, 28, 28), q = VBITS(w, 30, 30) || scalar, u = VBITS(w, 29, 29), size = VBITS(w, 23, 22), a = size >> 1;
+    v128 n = c->v[rn], m = c->v[rm], d = c->v[rd], r;
+    r.q = 0;
+    int qc = 0;
+#define LANES(es) (scalar ? 1 : (q ? 16 : 8) >> (es))
+    if (w >> 28 == 0xc) { /* SHA512H, SHA512H2, SHA512SU1, SHA512SU0: n is X, m is Y, d is W of the Arm ARM */
+#define RR(x, k) ((x) >> (k) | (x) << (64 - (k)))
+        if (!(w >> 21 & 1)) {
+            r.d[0] = d.d[0] + (RR(d.d[1], 1) ^ RR(d.d[1], 8) ^ d.d[1] >> 7);
+            r.d[1] = d.d[1] + (RR(n.d[0], 1) ^ RR(n.d[0], 8) ^ n.d[0] >> 7);
+        } else if (VBITS(w, 11, 10) == 2) {
+            for (int i = 0; i < 2; i++) r.d[i] = d.d[i] + (RR(n.d[i], 19) ^ RR(n.d[i], 61) ^ n.d[i] >> 6) + m.d[i];
+        } else if (VBITS(w, 11, 10) == 0) {
+            u64 y = m.d[1], t;
+            r.d[1] = ((y & n.d[0]) ^ (~y & n.d[1])) + (RR(y, 14) ^ RR(y, 18) ^ RR(y, 41)) + d.d[1];
+            t = r.d[1] + m.d[0];
+            r.d[0] = ((t & y) ^ (~t & n.d[0])) + (RR(t, 14) ^ RR(t, 18) ^ RR(t, 41)) + d.d[0];
+        } else {
+            u64 y0 = m.d[0], y1 = m.d[1], x = n.d[0], t;
+            r.d[1] = ((x & y1) ^ (x & y0) ^ (y1 & y0)) + (RR(y0, 28) ^ RR(y0, 34) ^ RR(y0, 39)) + d.d[1];
+            t = r.d[1];
+            r.d[0] = ((t & y0) ^ (t & y1) ^ (y1 & y0)) + (RR(t, 28) ^ RR(t, 34) ^ RR(t, 39)) + d.d[0];
+        }
+#undef RR
+        c->v[rd] = r;
+        return 1;
+    }
+    if ((w & 0x5f000000) == 0x1e000000 || (w & 0x5f000000) == 0x1f000000) { /* scalar half precision */
+        if (VBITS(w, 24, 24)) {
+            int o1 = VBITS(w, 21, 21), o0 = VBITS(w, 15, 15);
+            u64 ra = c->v[VBITS(w, 14, 10)].h[0], x = n.h[0];
+            if (o1) ra ^= 0x8000;
+            if (o1 != o0) x ^= 0x8000;
+            r.h[0] = (u16)fp_fma(1, ra, x, m.h[0]);
+        } else if (VBITS(w, 11, 10) == 2) {
+            static const u8 ops[] = { F_MUL, F_DIV, F_ADD, F_SUB, F_MAX, F_MIN, F_MAXNM, F_MINNM, F_MUL };
+            int op = VBITS(w, 15, 12);
+            r.h[0] = (u16)fp_2(1, ops[op], n.h[0], m.h[0]);
+            if (op == 8) r.h[0] ^= 0x8000; /* FNMUL */
+        } else {
+            static const u8 ops[] = { 0x2f, 0x6f, 0x7f, 0, 0, 0, 0, 0x18, 0x38, 0x19, 0x39, 0x58, 0, 0x59, 0x59 }; /* u:a:opcode */
+            int op = VBITS(w, 20, 15);
+            u64 o = 0;
+            int k = op == 1 ? 0x2f : op == 2 ? 0x6f : op == 3 ? 0x7f : ops[op - 1];
+            fp_1(1, k >> 6, k >> 5 & 1, (k & 0x1f), n.h[0], &o);
+            r.h[0] = (u16)o;
+        }
+        c->v[rd] = r;
+        return 1;
+    }
+    int opc5 = VBITS(w, 15, 11), misc = VBITS(w, 16, 12);
+    if ((w & 0x8f000400) == 0x0f000000) { /* by element */
+        int op = VBITS(w, 15, 12), h = VBITS(w, 11, 11), l = VBITS(w, 21, 21), mb = VBITS(w, 20, 20);
+        int hidx = h << 2 | l << 1 | mb, sidx = h << 1 | l;
+        v128 m16 = c->v[rm & 15];
+        if (op == 15 && !u) { /* SUDOT (size 0), USDOT (2) */
+            int us = size == 2;
+            for (int i = 0; i < LANES(2); i++) {
+                i32 s = 0;
+                for (int k = 0; k < 4; k++) s += us ? (i32)n.b[4 * i + k] * (i8)m.b[4 * sidx + k] : (i32)(i8)n.b[4 * i + k] * m.b[4 * sidx + k];
+                r.s[i] = d.s[i] + (u32)s;
+            }
+        } else if ((u && (op & 9) == 1 && !scalar) && (size == 1 || size == 2)) { /* FCMLA */
+            int es = size, rot = op >> 1 & 3, idx = es == 1 ? sidx : h, half = LANES(es) / 2;
+            u64 b0 = vget_u(&m, es, 2 * idx), b1 = vget_u(&m, es, 2 * idx + 1), sg = fp_sign(es);
+            for (int i = 0; i < half; i++) {
+                u64 x = vget_u(&n, es, 2 * i + (rot & 1)), e1 = rot & 1 ? b1 : b0, e2 = rot & 1 ? b0 : b1;
+                if (rot == 1 || rot == 2) e1 ^= sg;
+                if (rot == 2 || rot == 3) e2 ^= sg;
+                vset(&r, es, 2 * i, fp_fma(es, vget_u(&d, es, 2 * i), x, e1));
+                vset(&r, es, 2 * i + 1, fp_fma(es, vget_u(&d, es, 2 * i + 1), x, e2));
+            }
+        } else if (op == 1 || op == 5 || op == 9) { /* FMLA, FMLS, FMUL, FMULX */
+            int es = size == 0 ? 1 : size, idx = es == 1 ? hidx : es == 2 ? sidx : h;
+            u64 y = es == 1 ? m16.h[idx] : vget_u(&m, es, idx);
+            for (int i = 0; i < LANES(es); i++) {
+                u64 x = vget_u(&n, es, i);
+                vset(&r, es, i, op == 9 ? fp_2(es, u ? F_MULX : F_MUL, x, y) : fp_fma(es, vget_u(&d, es, i), op == 5 ? x ^ fp_sign(es) : x, y));
+            }
+        } else if (size == 2 && (u ? op == 8 || op == 12 : op == 0 || op == 4)) { /* FMLAL, FMLSL (2: upper half) */
+            for (int i = 0; i < LANES(2); i++) r.s[i] = (u32)fp_fmlal(d.s[i], n.h[i + (u ? LANES(2) : 0)], m16.h[hidx], op & 4);
+        } else { /* the saturating doubling multiplies, 16 and 32 bit */
+            int nb = ESBITS(size);
+            i64 y = size == 1 ? (i16)m16.h[hidx] : (i32)m.s[sidx];
+            if (op == 12 || op == 13) {
+                for (int i = 0; i < LANES(size); i++)
+                    vset(&r, size, i, u ? vsqrdmlah(vget_s(&d, size, i), vget_s(&n, size, i), y, nb, 0, &qc) : vsqdmulh(vget_s(&n, size, i), y, nb, op == 13, &qc));
+            } else if (op == 15) {
+                for (int i = 0; i < LANES(size); i++) vset(&r, size, i, vsqrdmlah(vget_s(&d, size, i), vget_s(&n, size, i), y, nb, 1, &qc));
+            } else { /* SQDMULL 11, SQDMLAL 3, SQDMLSL 7 */
+                int lanes = scalar ? 1 : 8 >> size, base = !scalar && q ? lanes : 0;
+                for (int i = 0; i < lanes; i++)
+                    vset(&r, size + 1, i, vsqdmull(vget_s(&d, size + 1, i), vget_s(&n, size, base + i), y, nb, op == 11 ? 0 : op == 3 ? 1 : 2, &qc));
+            }
+        }
+    } else if ((w & 0x8f000400) == 0x0f000400) { /* shift by immediate */
+        int immh = VBITS(w, 22, 19), es = 31 - __builtin_clz(immh), nb = ESBITS(es), ib = VBITS(w, 22, 16), left = ib - nb, right = 2 * nb - ib;
+        if (opc5 == 0x0a || opc5 == 0x08) { /* SLI, SRI */
+            u64 all = ~0ull >> (64 - nb);
+            for (int i = 0; i < LANES(es); i++) {
+                u64 x = vget_u(&n, es, i), o = vget_u(&d, es, i), keep;
+                if (opc5 == 0x0a) keep = (1ull << left) - 1, x <<= left;
+                else keep = right == 64 ? ~0ull : ~(all >> right), x = right == 64 ? 0 : x >> right;
+                vset(&r, es, i, (x & ~keep) | (o & keep));
+            }
+        } else if (opc5 >= 0x10 && opc5 <= 0x13) { /* [SU]Q[R]SHRN, SQ[R]SHRUN */
+            int lanes = scalar ? 1 : 8 >> es, base = !scalar && q ? lanes : 0, uin = u && opc5 >= 0x12;
+            if (base) r.d[0] = d.d[0];
+            for (int i = 0; i < lanes; i++) {
+                __int128 x = uin ? (__int128)vget_u(&n, es + 1, i) : vget_s(&n, es + 1, i);
+                vset(&r, es, base + i, (u ? vsat_u : vsat_s)(nb, vshift(x, -right, opc5 & 1), &qc));
+            }
+        } else if (opc5 == 0x0e || opc5 == 0x0c) { /* SQSHL, UQSHL, SQSHLU */
+            for (int i = 0; i < LANES(es); i++) {
+                __int128 x = u && opc5 == 0x0e ? (__int128)vget_u(&n, es, i) : vget_s(&n, es, i);
+                vset(&r, es, i, (u ? vsat_u : vsat_s)(nb, vshift(x, left, 0), &qc));
+            }
+        } else if (opc5 == 0x1c) {
+            for (int i = 0; i < LANES(es); i++) vset(&r, es, i, fp_fromint(es, vget_u(&n, es, i), u, right));
+        } else if (opc5 == 0x1f) {
+            for (int i = 0; i < LANES(es); i++) vset(&r, es, i, fp_toint(trunc(ldexp(fp_get(es, vget_u(&n, es, i)), right)), nb, u));
+        } else return 0;
+    } else if ((w & 0x8f60c400) == 0x0e400400) { /* three same, half precision */
+        int op = VBITS(w, 13, 11);
+        for (int i = 0; i < LANES(1); i++) {
+            u64 x = n.h[i], y = m.h[i], o;
+            double X = H2F((u16)x), Y = H2F((u16)y);
+            if (!scalar && u && op != 4 && op != 5 && op != 7 && !(op == 2 && a)) { /* pairwise */
+                int half = LANES(1) / 2, j = (i % half) * 2;
+                const v128 *s = i < half ? &n : &m;
+                x = s->h[j], y = s->h[j + 1];
+                if (op == 3) x = n.h[i], y = m.h[i];
+            }
+            switch (op) {
+            case 0: o = fp_2(1, a ? F_MINNM : F_MAXNM, x, y); break;
+            case 1: o = fp_fma(1, d.h[i], a ? x ^ 0x8000 : x, y); break;
+            case 2: o = fp_2(1, u ? (a ? F_ABD : F_ADD) : a ? F_SUB : F_ADD, x, y); break;
+            case 3: o = fp_2(1, u ? F_MUL : F_MULX, x, y); break;
+            case 4: o = (u ? (a ? X > Y : X >= Y) : X == Y) ? 0xffff : 0; break;
+            case 5: o = (a ? fabs(X) > fabs(Y) : fabs(X) >= fabs(Y)) ? 0xffff : 0; break;
+            case 6: o = fp_2(1, a ? F_MIN : F_MAX, x, y); break;
+            default: o = fp_2(1, u ? F_DIV : a ? F_RSQRTS : F_RECPS, x, y); break;
+            }
+            r.h[i] = (u16)o;
+        }
+    } else if ((w & 0x8f208400) == 0x0e008400) { /* three same, extra */
+        int op = VBITS(w, 14, 11);
+        if (u && op <= 1) { /* SQRDMLAH, SQRDMLSH */
+            for (int i = 0; i < LANES(size); i++) vset(&r, size, i, vsqrdmlah(vget_s(&d, size, i), vget_s(&n, size, i), vget_s(&m, size, i), ESBITS(size), op, &qc));
+        } else if (op == 3) { /* USDOT */
+            for (int i = 0; i < LANES(2); i++) {
+                i32 s = 0;
+                for (int k = 0; k < 4; k++) s += (i32)n.b[4 * i + k] * (i8)m.b[4 * i + k];
+                r.s[i] = d.s[i] + (u32)s;
+            }
+        } else if (op == 4 || op == 5) { /* SMMLA, UMMLA, USMMLA */
+            for (int i = 0; i < 4; i++) {
+                i32 s = 0;
+                for (int k = 0; k < 8; k++) {
+                    u8 x = n.b[8 * (i >> 1) + k], y = m.b[8 * (i & 1) + k];
+                    s += (u || op == 5 ? (i32)x : (i32)(i8)x) * (u ? (i32)y : (i32)(i8)y);
+                }
+                r.s[i] = d.s[i] + (u32)s;
+            }
+        } else if (op >= 8 && op < 12) { /* FCMLA */
+            int rot = op & 3;
+            u64 sg = fp_sign(size);
+            for (int i = 0; i < LANES(size) / 2; i++) {
+                u64 x = vget_u(&n, size, 2 * i + (rot & 1)), b0 = vget_u(&m, size, 2 * i), b1 = vget_u(&m, size, 2 * i + 1), e1 = rot & 1 ? b1 : b0, e2 = rot & 1 ? b0 : b1;
+                if (rot == 1 || rot == 2) e1 ^= sg;
+                if (rot == 2 || rot == 3) e2 ^= sg;
+                vset(&r, size, 2 * i, fp_fma(size, vget_u(&d, size, 2 * i), x, e1));
+                vset(&r, size, 2 * i + 1, fp_fma(size, vget_u(&d, size, 2 * i + 1), x, e2));
+            }
+        } else if (op == 12 || op == 14) { /* FCADD, #90 and #270 */
+            u64 sg = fp_sign(size);
+            for (int i = 0; i < LANES(size) / 2; i++) {
+                u64 b0 = vget_u(&m, size, 2 * i), b1 = vget_u(&m, size, 2 * i + 1);
+                vset(&r, size, 2 * i, fp_2(size, F_ADD, vget_u(&n, size, 2 * i), op == 12 ? b1 ^ sg : b1));
+                vset(&r, size, 2 * i + 1, fp_2(size, F_ADD, vget_u(&n, size, 2 * i + 1), op == 12 ? b0 : b0 ^ sg));
+            }
+        } else return 0;
+    } else if ((w & 0x8f200400) == 0x0e200400) { /* three same */
+        int es = opc5 >= 0x18 ? 2 + (size & 1) : size, nb = ESBITS(es);
+        if (!scalar && (opc5 == 0x1d || opc5 == 0x19) && (u ? opc5 == 0x19 : 1) && !(size & 1)) { /* FMLAL, FMLSL (2) */
+            int hi = opc5 == 0x19, L = LANES(2);
+            for (int i = 0; i < L; i++) r.s[i] = (u32)fp_fmlal(d.s[i], n.h[i + (hi ? L : 0)], m.h[i + (hi ? L : 0)], a);
+        } else for (int i = 0; i < LANES(es); i++) {
+            u64 x = vget_u(&n, es, i), y = vget_u(&m, es, i), o;
+            i64 X = vget_s(&n, es, i), Y = vget_s(&m, es, i);
+            if ((opc5 == 0x18 || opc5 == 0x1e) && u) { /* pairwise */
+                int half = LANES(es) / 2, j = (i % half) * 2;
+                const v128 *s = i < half ? &n : &m;
+                x = vget_u(s, es, j), y = vget_u(s, es, j + 1);
+            }
+            switch (opc5) {
+            case 0x01: o = u ? vsat_u(nb, (__int128)x + y, &qc) : vsat_s(nb, (__int128)X + Y, &qc); break;
+            case 0x05: o = u ? vsat_u(nb, (__int128)x - y, &qc) : vsat_s(nb, (__int128)X - Y, &qc); break;
+            case 0x09: case 0x0a: case 0x0b: {
+                __int128 s = vshift(u ? (__int128)x : X, (i8)y, opc5 != 0x09);
+                o = opc5 == 0x0a ? (u64)s : (u ? vsat_u : vsat_s)(nb, s, &qc);
+                break;
+            }
+            case 0x13: { /* PMUL */
+                o = 0;
+                for (int k = 0; k < 8; k++) if (y >> k & 1) o ^= x << k;
+                break;
+            }
+            case 0x16: o = vsqdmulh(X, Y, nb, u, &qc); break;
+            case 0x18: o = fp_2(es, a ? F_MINNM : F_MAXNM, x, y); break;
+            case 0x1b: o = fp_2(es, F_MULX, x, y); break;
+            case 0x1d: {
+                double p = fabs(fp_get(es, x)), t = fabs(fp_get(es, y));
+                o = (a ? p > t : p >= t) ? ~0ull : 0;
+                break;
+            }
+            case 0x1e: o = fp_2(es, a ? F_MIN : F_MAX, x, y); break;
+            default: return 0;
+            }
+            vset(&r, es, i, o);
+        }
+    } else if ((w & 0x8f200c00) == 0x0e200000) { /* three different: SQDMLAL 9, SQDMLSL 11, SQDMULL 13 */
+        int op = VBITS(w, 15, 12), lanes = scalar ? 1 : 8 >> size, base = !scalar && q ? lanes : 0;
+        for (int i = 0; i < lanes; i++)
+            vset(&r, size + 1, i, vsqdmull(vget_s(&d, size + 1, i), vget_s(&n, size, base + i), vget_s(&m, size, base + i), ESBITS(size), op == 13 ? 0 : op == 9 ? 1 : 2, &qc));
+    } else if ((w & 0x8f3e0c00) == 0x0e300800) { /* across lanes, or scalar pairwise */
+        int es = scalar ? (u ? 2 + (size & 1) : 1) : u ? 2 : 1, cnt = scalar ? 2 : (q ? 16 : 8) >> es;
+        int op = misc == 0x0c ? (a ? F_MINNM : F_MAXNM) : misc == 0x0d ? F_ADD : a ? F_MIN : F_MAX;
+        u64 v[8];
+        for (int i = 0; i < cnt; i++) v[i] = vget_u(&n, es, i);
+        for (; cnt > 1; cnt /= 2) for (int i = 0; i < cnt / 2; i++) v[i] = fp_2(es, op, v[2 * i], v[2 * i + 1]);
+        vset(&r, es, 0, v[0]);
+    } else if ((w & 0x8f3e0c00) == 0x0e200800 || (w & 0x8f7e0c00) == 0x0e780800) { /* two registers */
+        int half = VBITS(w, 22, 19) == 15, fp = misc >= 0x0c && misc != 0x12 && misc != 0x13 && misc != 0x14;
+        int es = half ? 1 : fp ? 2 + (size & 1) : misc == 0x05 ? 0 : size, nb = ESBITS(es); /* RBIT is bytes, whatever size says */
+        if (!half && misc == 0x16 && u) { /* FCVTXN */
+            int lanes = scalar ? 1 : 2, base = !scalar && q ? 2 : 0;
+            if (base) r.d[0] = d.d[0];
+            for (int i = 0; i < lanes; i++) r.s[base + i] = (u32)fp_xtn_odd(n.d[i]);
+        } else if (scalar && (misc == 0x14 || misc == 0x12)) { /* SQXTN, UQXTN, SQXTUN, scalar */
+            __int128 x = misc == 0x14 && u ? (__int128)vget_u(&n, es + 1, 0) : vget_s(&n, es + 1, 0);
+            vset(&r, es, 0, (u ? vsat_u : vsat_s)(nb, x, &qc));
+        } else for (int i = 0; i < LANES(es); i++) {
+            u64 x = vget_u(&n, es, i), o = 0;
+            i64 X = vget_s(&n, es, i), D = vget_s(&d, es, i);
+            if (!half && !fp) switch (misc) {
+                case 0x03: o = u ? vsat_u(nb, (__int128)vget_u(&d, es, i) + X, &qc) : vsat_s(nb, (__int128)D + x, &qc); break; /* USQADD, SUQADD */
+                case 0x05: for (int k = 0; k < 8; k++) o |= (x >> k & 1) << (7 - k); break; /* RBIT */
+                case 0x07: o = vsat_s(nb, u || X < 0 ? -(__int128)X : X, &qc); break; /* SQABS, SQNEG */
+                case 0x08: o = (u ? X >= 0 : X > 0) ? ~0ull : 0; break;
+                case 0x09: o = (u ? X <= 0 : X == 0) ? ~0ull : 0; break;
+                case 0x0a: o = X < 0 ? ~0ull : 0; break;
+                case 0x0b: o = u || X < 0 ? 0 - x : x; break;
+                default: return 0;
+            } else if (misc == 0x1c && a && !half) { /* URECPE, URSQRTE */
+                o = u ? (x >> 30 ? aot_rsqrt_est9(x >> 23) << 23 : 0xffffffff) : x >> 31 ? aot_recip_est9(x >> 23) << 23 : 0xffffffff;
+            } else if (misc == 0x1f && a && !u) { /* FRECPX */
+                u64 e = fp_inf(es), k = x & e;
+                int f = es == 1 ? 10 : es == 2 ? 23 : 52;
+                o = fp_isnan(es, x) ? x | fp_quiet(es) : (x & fp_sign(es)) | (k ? ~x & e : e - (1ull << f));
+            } else if (!fp_1(es, u, a, misc, x, &o)) return 0;
+            vset(&r, es, i, o);
+        }
+    } else return 0;
+    if (qc) c->fpsr |= 1 << 27; /* QC */
+    c->v[rd] = r;
+    return 1;
+#undef LANES
+}
+
 void aot_vinterp(cpu_t *c, u32 w) {
+    if (vsimd(c, w)) return;
     u32 rd = VBITS(w, 4, 0), rn = VBITS(w, 9, 5), rm = VBITS(w, 20, 16);
     int q = VBITS(w, 30, 30), u = VBITS(w, 29, 29), size = VBITS(w, 23, 22);
     v128 n = c->v[rn], m = c->v[rm], d = c->v[rd], r;
     r.q = 0;
     int qc = 0;
-    if ((w & 0x9f800400) == 0x0f000400 && (VBITS(w, 15, 11) == 0x0e || VBITS(w, 15, 11) == 0x0c)) {
-        /* SQSHL / UQSHL / SQSHLU (immediate) */
-        int immh = VBITS(w, 22, 19), es = 31 - __builtin_clz(immh), nb = 8 << es;
-        int sh = (int)VBITS(w, 22, 16) - nb, lanes = (q ? 16 : 8) >> es, op = VBITS(w, 15, 11);
-        for (int i = 0; i < lanes; i++) {
-            __int128 x = (u && op == 0x0e) ? (__int128)vget_u(&n, es, i) : (__int128)vget_s(&n, es, i);
-            __int128 y = vshift(x, sh, 0);
-            vset(&r, es, i, (u ? vsat_u : vsat_s)(nb, y, &qc));
-        }
-    } else if ((w & 0x9f800400) == 0x0f000400) { /* fixed-point <-> FP, vector */
-        int immhb = VBITS(w, 22, 16), dbl = immhb >= 64, fbits = (dbl ? 128 : 64) - immhb;
-        int lanes = dbl ? 2 : (q ? 4 : 2), tofp = VBITS(w, 15, 11) == 0x1c;
-        double scale = ldexp(1.0, fbits);
-        for (int i = 0; i < lanes; i++) {
-            if (tofp) {
-                double x = dbl ? (u ? (double)n.d[i] : (double)(i64)n.d[i]) : (u ? (double)n.s[i] : (double)(i32)n.s[i]);
-                if (dbl) r.df[i] = x / scale; else r.f[i] = (float)(dbl ? x / scale : ldexp((double)(u ? (double)n.s[i] : (double)(i32)n.s[i]), -fbits));
-            } else {
-                double x = (dbl ? n.df[i] : (double)n.f[i]) * scale;
-                if (dbl) r.d[i] = u ? FCVTZU64(x) : FCVTZS64(x);
-                else r.s[i] = u ? FCVTZU32(x) : FCVTZS32(x);
-            }
-        }
-    } else if ((w & 0x9ffe0c00) == 0x0ef80800) { /* FCM<cond> #0, half */
-        int op = VBITS(w, 16, 12), lanes = q ? 8 : 4;
-        if (op == 0x0f) { /* FABS (u=0) / FNEG (u=1): sign bit only */
-            for (int i = 0; i < lanes; i++) r.h[i] = u ? n.h[i] ^ 0x8000 : n.h[i] & 0x7fff;
-            c->v[rd] = r;
-            return;
-        }
-        for (int i = 0; i < lanes; i++) {
-            double x = H2F(n.h[i]);
-            int t = op == 0x0c ? (u ? x >= 0 : x > 0) : op == 0x0d ? (u ? x <= 0 : x == 0) : x < 0;
-            r.h[i] = t ? 0xffff : 0;
-        }
-    } else if ((w & 0x9f200400) == 0x0e200400) { /* three same */
+    if ((w & 0x9f200400) == 0x0e200400) { /* three same */
         int opcode = VBITS(w, 15, 11);
         if (opcode >= 0x18) {
             int dbl = VBITS(w, 22, 22), lanes = dbl ? 2 : (q ? 4 : 2);
@@ -1394,29 +2432,6 @@ void aot_vinterp(cpu_t *c, u32 w) {
                     if (dbl) r.df[i] = src->df[j] + src->df[j + 1];
                     else r.f[i] = src->f[j] + src->f[j + 1];
                 }
-            } else { /* FACGE (a=0) / FACGT (a=1) */
-                int gt = VBITS(w, 23, 23);
-                for (int i = 0; i < lanes; i++) {
-                    double a = dbl ? fabs(n.df[i]) : fabsf(n.f[i]), b = dbl ? fabs(m.df[i]) : fabsf(m.f[i]);
-                    u64 t = (gt ? a > b : a >= b) ? ~0ull : 0;
-                    if (dbl) r.d[i] = t; else r.s[i] = (u32)t;
-                }
-            }
-        } else if (opcode == 0x09 || opcode == 0x0a || opcode == 0x0b) { /* [SU]QSHL, [SU]RSHL, [SU]QRSHL */
-            int lanes = (q ? 16 : 8) >> size, nb = 8 << size;
-            for (int i = 0; i < lanes; i++) {
-                __int128 x = u ? (__int128)vget_u(&n, size, i) : (__int128)vget_s(&n, size, i);
-                int sh = (i8)vget_u(&m, size, i);
-                __int128 y = vshift(x, sh, opcode != 0x09);
-                u64 v = opcode == 0x0a ? (u64)y : (u ? vsat_u : vsat_s)(nb, y, &qc);
-                vset(&r, size, i, v);
-            }
-        } else if (opcode == 0x16) { /* SQDMULH (u=0) / SQRDMULH (u=1) */
-            int lanes = (q ? 16 : 8) >> size, nb = 8 << size;
-            for (int i = 0; i < lanes; i++) {
-                __int128 p = 2 * (__int128)vget_s(&n, size, i) * vget_s(&m, size, i);
-                if (u) p += (__int128)1 << (nb - 1);
-                vset(&r, size, i, vsat_s(nb, p >> nb, &qc));
             }
         } else { /* [SU]HADD 0, [SU]RHADD 2, [SU]HSUB 4 */
             int lanes = (q ? 16 : 8) >> size;

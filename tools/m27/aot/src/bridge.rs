@@ -52,12 +52,15 @@ const VA_INT: &[(&str, usize)] = &[
     ("syscall", 1),
     ("open_dprotected_np", 4),
     ("guarded_open_np", 4),
-    ("execl", 1),
-    ("execlp", 1),
+    ("execl", 2),
+    ("execlp", 2),
     // private (MobileGestalt): NULL-terminated list of device-type strings
     ("MGIsDeviceOneOfType", 1),
     // private (libsandbox): sandbox_check(pid, operation, filter type, filter argument...)
     ("sandbox_check", 3),
+    // same shape (reference or unique id instead of the pid; by_uniqueid has one more fixed argument)
+    ("sandbox_check_by_reference", 3),
+    ("sandbox_check_by_uniqueid", 4),
 ];
 
 const RECT: &str = "{CGRect={CGPoint=dd}{CGSize=dd}}";
@@ -158,6 +161,15 @@ const CSIGS: &[(&str, &str)] = &[
     ("TCCAccessResetForBundleIdWithAuditToken", "C^v^vK"),
     ("TCCCreateDesignatedRequirementIdentityFromAuditTokenForService", "^vK^v^v^v"),
     ("tcc_credential_create_for_process_with_audit_token", "^vK"),
+    // from the bundle branch (aiyan's 9d77d5b3, 80723061, 3617d1d1), names main had no entry for; where both had one,
+    // main's is kept (main #119 checked the token position in both caches).
+    // SkyLight (WindowManager, ControlCenter): the transaction setters take their matrix or rect by value, a memory-class
+    // copy on the x86_64 stack but a pointer (CGAffineTransform, CATransform3D) or d0..d3 (CGRect) on arm64.
+    ("SLSTransactionSetWindowTransform", "v^viiiA"), ("SLSTransactionSetSpaceTransform", "v^vqiA"),
+    ("SLSTransactionSetWindowTransform3D", "v^viT"), ("SLSTransactionSetWindowLockedBoundsAtPlace", "v^viiR"),
+    // found by find_byvalue.py: x0/x1 point at the two tokens on arm64; launchd calls the proc_* pair
+    ("proc_signal_delegate", "iKKi"), ("proc_terminate_delegate", "iKK^v"), ("CAColorMatrixConcat", "MMM"),
+    ("CPCopyBundleIdentifierAndTeamFromAuditToken", "C^v^vK"), ("TCCCreateIndirectObjectIdentityFromAuditToken", "^vK"),
     ("tcc_authorization_check_audit_token_with_indirect_object", "^v^vK^v^v"),
     ("sandbox_container_path_for_audit_token", "iK^v^v"),
     ("sandbox_query_user_intent_for_process_with_audit_token", "iK^vI^v^v"),
@@ -173,6 +185,23 @@ const CSIGS: &[(&str, &str)] = &[
     ("MSVBundleIDForAuditToken", "@K"), ("NEUIDForAuditToken", "IK"), ("CP_GetPathForAuditToken", "@K"),
     // returns the 32-byte token: through x8 on arm64, a hidden rdi on x86_64 (as T and M above)
     ("SIUserCtxGetAuditToken", "K^v"),
+    // Private SpotlightIndex SPI (no header). Both take a 24-byte struct by value in the middle of their arguments:
+    // a pointer in a register on arm64 (mds: x6 for SIOpenIndex, x5 for SICreateNewIndex), a copy at 0x10(%rbp)
+    // on x86_64, with the arguments after it at 0x28, 0x30 and 0x38(%rbp) (27.3's x86_64 bodies read those).
+    // Passed as a pointer, mds died in _SIOpenIndex on a word of the caller's frame taken for one.
+    ("SIOpenIndex", "i^v^v^v^v^v^v{sidx=QQQ}^v^v^v"), ("SICreateNewIndex", "i^v^v^v^v^v{sidx=QQQ}^v^v^v"),
+    // SIUserCtxCreate(a, b, <1104-byte struct>, audit token, c, d, e, f, g, h, i, <byte>, j): mds passes the two
+    // structs by reference in x2 and x3; 27.3's x86_64 body reads them at 0x10(%rbp) and 0x460(%rbp) and the last
+    // five arguments from 0x480(%rbp) on. As pointers, mds died in objc_retain on a word of the token.
+    ("SIUserCtxCreate", "^v^v^v{sictx=[138Q]}K^v^v^v^v^v^v^vC^v"),
+    // MetadataUtilities' plist object (24 bytes: buffer, a second word, offset and type) by value. arm64 passes
+    // its address in a register and returns one through x8; x86_64 reads a copy at 0x10(%rbp) (type byte at
+    // 0x24(%rbp)) and returns through a hidden rdi. The names are mds's imports: Metadata.framework re-exports
+    // each as MetadataUtilities' _MDPlist... . As pointers, mds died in _MDPlistDataGetBytePtr.
+    ("MDPlistGetRootPlistObject", "{mdpo=QQQ}^v"), ("MDPlistArrayGetCount", "Q{mdpo=QQQ}"),
+    ("MDPlistArrayGetPlistObjectAtIndex", "{mdpo=QQQ}{mdpo=QQQ}q"), ("MDPlistDataGetBytePtr", "^v{mdpo=QQQ}^Q"),
+    ("MDPlistDictionaryGetPlistObjectForKey", "B{mdpo=QQQ}^vQ^v"), ("MDPlistGetPlistObjectType", "i{mdpo=QQQ}"),
+    ("MDPlistNumberGetIntValue", "q{mdpo=QQQ}"),
     // Swift explodes a uuid_t tuple into 16 UInt8 arguments: arm64 puts 8 in x0..x7 and packs the
     // other 8 into consecutive stack bytes, x86_64 gives 6 registers and 8-byte stack slots.
     // The 16-byte result is indirect: '>' passes arm x8 as the x86 swiftcc result register rax.
@@ -184,6 +213,15 @@ const CSIGS: &[(&str, &str)] = &[
     // Lifted code reaches these through dlsym pointers (MenuBarAgent): see the icsig table below.
     ("CAContentIntersectorGetTopLevelRect", "R^v"),
     ("CAContentIntersectorIntersectsLayer", "C^vR^vf"),
+    // SkyLight, and CoreGraphics' CGS names for the same calls, with geometry by value (d0..d3 / a pointer to the
+    // transform on arm64, a copy on the x86_64 stack; a returned CGRect through a hidden rdi). Signatures from public
+    // users: AltTab calls SLSWindowIteratorGetBounds through a dlsym'd @convention(c) pointer (untyped, the iterator
+    // landed in the result register and SkyLight aborted in iterator_seek; AltTab issue #5819 is the same bug on Intel
+    // Macs); yabai declares the display lookups and SLSSetWindowTransform (src/misc/extern.h).
+    ("SLSWindowIteratorGetBounds", "R^v"),
+    ("SLSCopyBestManagedDisplayForRect", "^viR"), ("CGSCopyBestManagedDisplayForRect", "^viR"),
+    ("SLSCopyBestManagedDisplayForPoint", "^viP"), ("CGSCopyBestManagedDisplayForPoint", "^viP"),
+    ("SLSSetWindowTransform", "iiIA"), ("CGSSetWindowTransform", "iiIA"),
     // DesktopServicesPriv (Finder: Cmd+N, "New Finder Window"): NodeCreateNewNodeQuery(name, attrs, int, array,
     // compare fn, NodeClientContext). The 24-byte context is by reference on arm64 (x5) but a by-value copy on the
     // x86_64 stack, which the generic bridge fills with x6, x7 and [sp] (stale pointers: a call through garbage).
@@ -245,15 +283,42 @@ fn base(name: &str) -> &str {
     n.split('$').next().unwrap_or(n)
 }
 
+/// Which message send an import is. All three take their arguments as a method does, in x0..x7 and v0..v7 (none is
+/// variadic at the machine level, whatever the prototype's `...` says), and the supers take an `objc_super *` in x0.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Dispatch {
+    /// objc_msgSend
+    Plain = 0,
+    /// objc_msgSendSuper2 (what clang and Swift emit): the lookup starts at the superclass of objc_super's class
+    Super2 = 1,
+    /// objc_msgSendSuper (objc2's `msg_send![super(..)]`, Rust Tauri apps): the lookup starts at objc_super's class
+    Super = 2,
+}
+
+impl Dispatch {
+    /// The x86_64 variant that returns a struct in memory (arm64 has none: x8 carries the address).
+    pub fn stret(self) -> &'static str {
+        match self {
+            Dispatch::Plain => "_objc_msgSend_stret",
+            Dispatch::Super2 => "_objc_msgSendSuper2_stret",
+            Dispatch::Super => "_objc_msgSendSuper_stret",
+        }
+    }
+}
+
+#[derive(Debug)]
 pub enum Kind {
     Generic,
     VaList(usize, &'static str),
+    /// a VaList whose twin is a printf or scanf (flavor: see FMT_FAMILY): called by the runtime, which reads the
+    /// format for a %L (long double), whose size differs on x86_64
+    VaFmtVia(usize, &'static str, u8),
     VaInt(usize),
     /// fixed count, format register, objc string format
     VaFmt(usize, usize, u8),
     /// fixed count, doubles: NULL-key-terminated key/value pairs, the values integers/pointers or doubles
     VaPairs(usize, bool),
-    MsgSend { super2: bool },
+    MsgSend(Dispatch),
     /// typed C call with this ObjC-style encoding (return first)
     Csig(String),
     /// typed variadic C call: the encoding as above, the fixed argument count; the variadic slots are
@@ -261,15 +326,43 @@ pub enum Kind {
     CsigVa(String, usize),
     /// process-ending call: log the arm caller and a backtrace first, then call it
     Fatal,
+    /// setjmp (0), _setjmp (1), sigsetjmp (2): the runtime's (aot_x86.s aot_setjmp), which saves the lifted caller's
+    /// x86 state; an x86 one would save the bridge's own frame. The bridge only jumps there.
+    SetJmp(u8),
+    /// longjmp (0), _longjmp (1), siglongjmp (2) to a SetJmp's jmp_buf (rt/aot_rt.c aot_longjmp)
+    LongJmp(u8),
+    /// pthread_get_stackaddr_np (0), pthread_get_stacksize_np (1): of its own thread, translated code is told the
+    /// bounds of the arm stack it runs on (rt/aot_rt.c aot_pthread_stack)
+    PthreadStack(u8),
+    /// a way to get executable memory (mmap, mprotect, vm_protect, mach_vm_protect, pthread_jit_write_protect_supported_np,
+    /// SecTaskCopyValueForEntitlement): translated code cannot run what it writes, so the runtime refuses it
+    /// (rt/aot_abi.c aot_jit_call; the `how` there)
+    Jit(u8),
+    /// CoreMIDI calls that pass a MIDIPacketList or take a read proc or block for one (see MIDI): the packets of a
+    /// list are 4-byte aligned on arm64 and packed on x86_64 (rt/aot_abi.c aot_midi)
+    Midi(u8),
+    /// registers callbacks that x86 code calls for a struct returned in memory (SRET_CALLBACKS): functions of the image
+    /// among x0..x7 become native adapters that take the hidden result argument (rt aot_sret_callbacks), then a
+    /// generic call
+    SretCallbacks,
     /// takes a va_list as argument k: the arm va_list is a pointer to 8-byte stack slots, the x86
     /// one a struct; wrap the arm pointer as the overflow area of an x86 va_list
     TakesVaList(usize),
+    /// a printf or scanf (flavor: see FMT_FAMILY) that takes a va_list as argument k, the format as k-1: as
+    /// TakesVaList, but a %L (long double) has a different size on x86_64, which the runtime converts
+    VaListFmt(usize, u8),
     /// returns an integer narrower than 32 bits (@encode B c C s S): x86 leaves the rest of eax
     /// undefined, arm64 callers expect it extended to 32 bits
     RetExt(char),
     /// returns a C++ class by value: arm passes the result address in x8, x86 as a hidden first
     /// argument; shift x0..x6 up one and put x8 in x0
     SretX8,
+    /// C++ constructor or destructor: arm64 ones return `this` (itanium::returns_this)
+    ReturnsThis,
+    /// C++ function with `std::string` arguments or a `const std::string &` result (itanium::string_args): the arm
+    /// caller's strings have libc++'s alternate layout, the x86_64 callee's the standard one. The flag: a
+    /// constructor, which also returns `this`
+    CxxStr(crate::itanium::StrSig, bool),
     /// A Swift call with packed arm64 stack arguments: (x86 slot, arm offset, size).
     SwiftPk(&'static [(u16, u16, u16)]),
     /// ___chkstk_darwin: on arm64 the size is in x9 (bytes) and the probe is
@@ -279,7 +372,20 @@ pub enum Kind {
     Tlv,
     /// `objc_release_x8` and friends: the plain function with its argument in register `reg` (see `reg_arg`)
     RegArg(RegArg),
+    /// a SecureTransport call with an `SSLCipherSuite` array or pointer: 16 bits wide on arm64, 32 on x86_64; the
+    /// runtime (aot_ssl_cipher) converts through a buffer of the x86_64 width. The number: which arguments (see there)
+    SslCipher(u8),
 }
+
+/// SecureTransport functions that pass `SSLCipherSuite` values by address (Security/CipherSuite.h: uint16_t on arm64
+/// macOS, uint32_t on x86_64), with how aot_ssl_cipher converts them. By value (sec_protocol_options_add_tls_ciphersuite,
+/// sec_protocol_metadata_get_negotiated_ciphersuite) the register holds the same number either way.
+const SSL_CIPHER: &[(&str, u8)] = &[
+    ("SSLGetEnabledCiphers", 0),
+    ("SSLGetNegotiatedCipher", 2),
+    ("SSLGetSupportedCiphers", 0),
+    ("SSLSetEnabledCiphers", 1),
+];
 
 /// The reference counting calls the arm64 libobjc and libswiftCore export once per argument register
 /// (`objc_retain_x8`, `swift_release_x19`, `swift_bridgeObjectRetain_x2` ...), for x0-x15 and x19-x28. Each is the plain
@@ -354,6 +460,77 @@ const TAKES_VA_LIST: &[(&str, usize)] = &[
     ("vwarnx", 1),
     ("vwprintf", 1),
 ];
+
+/// printf and scanf calls whose format the runtime reads (aot_call_fmt, aot_call_valist): the flavor (0 C, 1 CFString,
+/// 4 C scanf, 5 wide printf, 6 wide scanf; rt/aot_abi.c's F_*). The format is the last fixed argument, the one before
+/// the va_list. Here are the va_list takers and the variadics whose format the SDK headers do not mark.
+const FMT_FAMILY: &[(&str, u8)] = &[
+    ("CFStringAppendFormatAndArguments", 1),
+    ("CFStringCreateWithFormatAndArguments", 1),
+    ("NSLogv", 1),
+    ("__vsnprintf_chk", 0),
+    ("__vsprintf_chk", 0),
+    ("asl_vlog", 0),
+    ("fscanf", 4),
+    ("fscanf_l", 4),
+    ("fwprintf", 5),
+    ("fwprintf_l", 5),
+    ("fwscanf", 6),
+    ("fwscanf_l", 6),
+    ("scanf", 4),
+    ("scanf_l", 4),
+    ("sscanf", 4),
+    ("sscanf_l", 4),
+    ("swprintf", 5),
+    ("swprintf_l", 5),
+    ("swscanf", 6),
+    ("swscanf_l", 6),
+    ("vasprintf", 0),
+    ("vasprintf_l", 0),
+    ("vdprintf", 0),
+    ("vdprintf_l", 0),
+    ("verr", 0),
+    ("verrc", 0),
+    ("verrx", 0),
+    ("vfprintf", 0),
+    ("vfprintf_l", 0),
+    ("vfscanf", 4),
+    ("vfscanf_l", 4),
+    ("vfwprintf", 5),
+    ("vfwprintf_l", 5),
+    ("vfwscanf", 6),
+    ("vfwscanf_l", 6),
+    ("vprintf", 0),
+    ("vprintf_l", 0),
+    ("vscanf", 4),
+    ("vscanf_l", 4),
+    ("vsnprintf", 0),
+    ("vsnprintf_l", 0),
+    ("vsprintf", 0),
+    ("vsprintf_l", 0),
+    ("vsscanf", 4),
+    ("vsscanf_l", 4),
+    ("vswprintf", 5),
+    ("vswprintf_l", 5),
+    ("vswscanf", 6),
+    ("vswscanf_l", 6),
+    ("vsyslog", 0),
+    ("vwarn", 0),
+    ("vwarnc", 0),
+    ("vwarnx", 0),
+    ("vwprintf", 5),
+    ("vwprintf_l", 5),
+    ("vwscanf", 6),
+    ("vwscanf_l", 6),
+    ("wprintf", 5),
+    ("wprintf_l", 5),
+    ("wscanf", 6),
+    ("wscanf_l", 6),
+];
+
+fn fmt_family(b: &str) -> Option<u8> {
+    FMT_FAMILY.binary_search_by(|e| e.0.cmp(b)).ok().map(|i| FMT_FAMILY[i].1)
+}
 
 /// Swift runtime C entry points that return `bool` (not in the SDK headers; from the runtime's own
 /// HeapObject.h, Casting.h, RuntimeFunctions.def).
@@ -512,23 +689,118 @@ fn ret_ext(name: &str) -> Option<char> {
     db.binary_search_by(|e| e.0.cmp(name)).ok().map(|i| db[i].1)
 }
 
-/// libc++ functions that return std::string by value (the ones rt/aot_cxx.cpp defines)
+/// Functions that return a `const std::string &` but say so nowhere: only a template's name has its return type.
+/// CLConnectionMessage::name(): CoreLocationAgent reads byte 23 of the result for the long-string flag (the alternate
+/// layout's), KNOWN-ISSUES C3.
+const RETURNS_STRING_REF: &[&str] = &["__ZNK19CLConnectionMessage4nameEv"];
+
+/// The classes the imports of the binary being translated show (itanium::class_of): a function under one of them takes
+/// `this` in x0. A namespace function is mangled the same way, so a prefix nothing shows to be a class gets no string
+/// conversion.
+static CLASSES: std::sync::RwLock<std::collections::BTreeSet<String>> = std::sync::RwLock::new(std::collections::BTreeSet::new());
+
+/// Learn the classes from the import names (call before lifting: classify() depends on them).
+pub fn note_imports<'a>(names: impl IntoIterator<Item = &'a str>) {
+    let found: Vec<String> = names.into_iter().filter_map(crate::itanium::class_of).collect();
+    CLASSES.write().unwrap().extend(found);
+}
+
+/// The string arguments and result of C++ import `name`, if it has any the bridge has to convert.
+pub fn string_sig(name: &str) -> Option<crate::itanium::StrSig> {
+    let classes = CLASSES.read().unwrap();
+    let mut sig = crate::itanium::string_args(name, &|p| classes.contains(p)).unwrap_or_default();
+    sig.ret_ref |= RETURNS_STRING_REF.contains(&name);
+    (sig != Default::default()).then_some(sig)
+}
+
+/// The statements around the call to `t_{i}` that convert the strings: before it each argument becomes an
+/// x86_64-layout copy (sharing the characters), after it what the callee may have changed or taken goes back, and a
+/// returned reference becomes one to an alternate-layout view. A callee that was recompiled too (aot_is_entry) is arm
+/// code and gets the strings as they are.
+fn string_conv(sig: &crate::itanium::StrSig, i: usize) -> (String, String) {
+    use crate::itanium::StrArg;
+    let mut pre = format!("aot_xstr xs[{}] = {{{{{{0}}}}}}; int x86 = !aot_is_entry((u64)t_{i}); if (x86) {{ ", sig.args.len().max(1));
+    let mut post = String::new();
+    // a static member has every argument one register lower
+    let shift = match sig.args.first() {
+        Some(&(r, _)) if sig.maybe_static => {
+            let _ = write!(pre, "u32 st = aot_xstr_static(c, {r}); ");
+            " - st"
+        }
+        _ => "",
+    };
+    for (k, &(reg, how)) in sig.args.iter().enumerate() {
+        let _ = write!(pre, "aot_xstr_in(c, {reg}{shift}, &xs[{k}]); ");
+        let _ = write!(post, " aot_xstr_out(&xs[{k}], {});", (how != StrArg::ConstRef) as u8);
+    }
+    pre.push_str("} ");
+    if sig.ret_ref {
+        post.push_str(" if (x86 && !CEXC(c)) c->x[0] = aot_xstr_ret(c->x[0]);");
+    }
+    (pre, post)
+}
+
+/// libc++ functions that return std::string by value (the ones rt/aot_cxx.cpp defines), or another class in memory
+/// (libcxx.rs: std::filesystem::path, file_status ...)
 pub fn returns_string(name: &str) -> bool {
     const SB: &str = "IcNS_11char_traitsIcEENS_9allocatorIcEEE3strEv";
-    name.starts_with("__ZNSt3__19to_stringE")
+    crate::libcxx::returns_class(name)
+        || name.starts_with("__ZNSt3__19to_stringE")
         || name.starts_with("__ZNSt3__1plIcNS_11char_traitsIcEENS_9allocatorIcEEEENS_12basic_stringIT_T0_T1_EE")
         || (name.starts_with("__ZNKSt3__1") && name.ends_with(SB))
 }
 
+/// CoreMIDI calls whose MIDIPacketList spacing differs (aot_midi's `how`)
+const MIDI: &[(&str, u8)] = &[
+    ("MIDIDestinationCreate", 4),
+    ("MIDIDestinationCreateWithBlock", 6),
+    ("MIDIInputPortCreate", 3),
+    ("MIDIInputPortCreateWithBlock", 5),
+    ("MIDIPacketListAdd", 2),
+    ("MIDIReceived", 1),
+    ("MIDISend", 0),
+];
+
+/// Imports whose callback arguments return a struct in memory, which x86 callers pass as a hidden first argument and
+/// arm64 ones in x8. SpotlightIndex's path filter (mds): a 32-byte result; entered the generic way the filter took the
+/// result buffer for its object and mds crashed in objc_msgSend on every user query.
+const SRET_CALLBACKS: &[&str] = &["SIPathFilterCreate"];
+
 pub fn classify(name: &str) -> Kind {
     let b = base(name);
+    if let Some(&(_, how)) = MIDI.iter().find(|e| e.0 == b) {
+        return Kind::Midi(how);
+    }
     match b {
-        "objc_msgSend" => return Kind::MsgSend { super2: false },
-        "objc_msgSendSuper2" => return Kind::MsgSend { super2: true },
+        "objc_msgSend" => return Kind::MsgSend(Dispatch::Plain),
+        "objc_msgSendSuper2" => return Kind::MsgSend(Dispatch::Super2),
+        "objc_msgSendSuper" => return Kind::MsgSend(Dispatch::Super),
         _ => {}
     }
     if b == "__chkstk_darwin" {
         return Kind::Chkstk;
+    }
+    match b {
+        "setjmp" => return Kind::SetJmp(0),
+        "_setjmp" => return Kind::SetJmp(1),
+        "sigsetjmp" => return Kind::SetJmp(2),
+        "longjmp" => return Kind::LongJmp(0),
+        "_longjmp" => return Kind::LongJmp(1),
+        "siglongjmp" => return Kind::LongJmp(2),
+        _ => {}
+    }
+    match b {
+        "pthread_get_stackaddr_np" => return Kind::PthreadStack(0),
+        "pthread_get_stacksize_np" => return Kind::PthreadStack(1),
+        _ => {}
+    }
+    match b {
+        "mmap" => return Kind::Jit(0),
+        "mprotect" => return Kind::Jit(1),
+        "vm_protect" | "mach_vm_protect" => return Kind::Jit(2),
+        "pthread_jit_write_protect_supported_np" => return Kind::Jit(3),
+        "SecTaskCopyValueForEntitlement" => return Kind::Jit(4),
+        _ => {}
     }
     if name == "__tlv_bootstrap" {
         return Kind::Tlv;
@@ -536,11 +808,28 @@ pub fn classify(name: &str) -> Kind {
     if let Some(r) = reg_arg(name) {
         return Kind::RegArg(r);
     }
+    if let Some(&(_, how)) = SSL_CIPHER.iter().find(|e| e.0 == b) {
+        return Kind::SslCipher(how);
+    }
     if returns_string(name) {
         return Kind::SretX8;
     }
-    if let Ok(i) = TAKES_VA_LIST.binary_search_by(|e| e.0.cmp(b)) {
-        return Kind::TakesVaList(TAKES_VA_LIST[i].1);
+    if let Some(sig) = string_sig(name) {
+        return Kind::CxxStr(sig, crate::itanium::returns_this(name));
+    }
+    if crate::itanium::returns_this(name) {
+        return Kind::ReturnsThis;
+    }
+    // the SDK's other va_list takers (gen_variadics.py); only one in a register can be rewritten in place
+    let k = TAKES_VA_LIST.binary_search_by(|e| e.0.cmp(b)).ok().map(|i| TAKES_VA_LIST[i].1).or_else(|| {
+        let db = crate::variadic_db::C_TAKES_VA_LIST;
+        db.binary_search_by(|e| e.0.cmp(b)).ok().map(|i| db[i].1 as usize).filter(|&k| k < 8)
+    });
+    if let Some(k) = k {
+        return match fmt_family(b) {
+            Some(flavor) if k > 0 => Kind::VaListFmt(k, flavor),
+            _ => Kind::TakesVaList(k),
+        };
     }
     if let Ok(i) = crate::swiftpk_db::SWIFT_PK.binary_search_by(|e| e.0.cmp(b)) {
         return Kind::SwiftPk(crate::swiftpk_db::SWIFT_PK[i].1);
@@ -554,12 +843,18 @@ pub fn classify(name: &str) -> Kind {
     if let Some(e) = ret_ext(b) {
         return Kind::RetExt(e);
     }
+    if SRET_CALLBACKS.contains(&b) {
+        return Kind::SretCallbacks;
+    }
     if matches!(b, "__stack_chk_fail" | "abort" | "__assert_rtn" | "abort_with_reason" | "abort_with_payload" | "__chk_fail_overflow" | "__chk_fail_overlap") {
         return Kind::Fatal;
     }
     if let Some(&(_, n, v)) = VA_LIST.iter().find(|e| e.0 == b) {
         if !v.is_empty() {
-            return Kind::VaList(n, v);
+            return match fmt_family(v) {
+                Some(flavor) if n > 0 => Kind::VaFmtVia(n, v, flavor),
+                _ => Kind::VaList(n, v),
+            };
         }
     }
     if let Some(&(_, n)) = VA_INT.iter().find(|e| e.0 == b) {
@@ -575,6 +870,9 @@ pub fn classify(name: &str) -> Kind {
             let flavor = match k { 2 => 1, 3 => 2, 4 => 3, _ => 0 };
             return Kind::VaFmt(n as usize, f as usize - 1, flavor);
         }
+        if let Some(flavor) = fmt_family(b).filter(|_| n > 0) {
+            return Kind::VaFmt(n as usize, n as usize - 1, flavor);
+        }
         return Kind::VaInt(n as usize);
     }
     Kind::Generic
@@ -586,6 +884,62 @@ pub fn classify(name: &str) -> Kind {
 pub fn is_generic(name: &str) -> bool {
     let n = name.trim_start_matches('_');
     !(n.starts_with("$s") || n.starts_with("$S") || n.starts_with("swift_")) && matches!(classify(name), Kind::Generic)
+}
+
+/// Whether a result address in x8 can belong to import `name` at all: plain C and C++, and none of the functions that are
+/// known to return nothing in memory (their callers leave a dead value in x8 now and then).
+pub fn may_sret(name: &str) -> bool {
+    let n = name.trim_start_matches('_');
+    (name.starts_with("__Z") || is_generic(name))
+        && !returns_string(name)
+        && !["_Zdl", "_Zda", "_Znw", "_Zna", "Zdl", "Zda", "Znw", "Zna", "objc_", "str", "mem", "cxa_"].iter().any(|p| n.starts_with(p))
+        && !matches!(name, "__tlv_bootstrap" | "__Unwind_Resume")
+}
+
+/// What a call site adds to the generic bridge (callsites.rs).
+#[derive(Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Debug)]
+pub struct Extra {
+    /// the result goes to the address in x8: x86_64 takes it as a hidden first argument
+    pub sret: bool,
+    /// this argument is a va_list: wrap the arm pointer as the overflow area of an x86 one
+    pub va_list: Option<u8>,
+}
+
+impl Extra {
+    /// The name of the bridge for import `i`.
+    pub fn bridge(&self, i: usize) -> String {
+        format!("B_{i}{}{}", if self.sret { "s" } else { "" }, self.va_list.map(|k| format!("v{k}")).unwrap_or_default())
+    }
+}
+
+/// The bridges for `hinted` calls. Both changes are for an x86_64 callee: a dylib that was recompiled too is entered through
+/// aot_enter, which hands x8 (as rax) and the plain va_list pointer on to arm code as they are.
+pub fn emit_hinted(hinted: &[(usize, String, Extra)]) -> String {
+    let mut c = String::new();
+    for (i, name, x) in hinted {
+        let _ = write!(
+            c,
+            "void {}(cpu_t *c) {{ extern char t_{i}[] __asm__({}); ",
+            x.bridge(*i),
+            quote(&crate::x86names::x86_name(name))
+        );
+        if let Some(k) = x.va_list {
+            let _ = write!(c, "aot_va va = {{ 48, 304, (void *)c->x[{k}], 0 }}; if (!aot_is_entry((u64)t_{i})) c->x[{k}] = (u64)&va; ");
+        }
+        // a constructor or destructor still returns `this` on arm64 (Kind::ReturnsThis), sret hint or not
+        let this = crate::itanium::returns_this(name);
+        if this {
+            let _ = write!(c, "u64 self = c->x[0]; ");
+        }
+        // string arguments are converted before the result address moves into x0 (their registers are the arm ones)
+        let (pre, post) = string_sig(name).map(|s| string_conv(&s, *i)).unwrap_or_default();
+        c.push_str(&pre);
+        if x.sret {
+            let _ = write!(c, "if (!aot_is_entry((u64)t_{i})) {{ for (int k = 7; k > 0; k--) c->x[k] = c->x[k - 1]; c->x[0] = c->x[8]; }} ");
+        }
+        let _ = writeln!(c, "aot_call_generic(c, (u64)t_{i});{post}{} }}", if this { " if (!CEXC(c)) c->x[0] = self;" } else { "" });
+    }
+    c
 }
 
 fn quote(s: &str) -> String {
@@ -600,12 +954,7 @@ fn c_str(s: &str) -> String {
 /// The C text of the runtime signature table for indirect calls (aot_icall looks the callee up by
 /// its dladdr symbol name): every name `csig()` knows, sorted in strcmp byte order.
 fn icsig_table() -> String {
-    let mut m: std::collections::BTreeMap<&str, String> = std::collections::BTreeMap::new();
-    for &(n, _) in CSIGS.iter().chain(crate::csig_db::CSIG_DB.iter()) {
-        if let Some(e) = csig(n) {
-            m.entry(n).or_insert(e); // csig() already prefers CSIGS; the first insert is that one
-        }
-    }
+    let m = icsig_entries();
     let mut names = String::from("const char *const aot_icsig_names[] = {\n");
     let mut ccs = String::from("csig_cache aot_icsig_cc[] = {\n");
     for (n, e) in &m {
@@ -617,11 +966,22 @@ fn icsig_table() -> String {
     format!("{names}{ccs}const unsigned aot_nicsig = {};\n", m.len())
 }
 
+/// (name, encoding) for that table, in strcmp byte order (also the Cranelift glue's source).
+pub(crate) fn icsig_entries() -> Vec<(&'static str, String)> {
+    let mut m: std::collections::BTreeMap<&str, String> = std::collections::BTreeMap::new();
+    for &(n, _) in CSIGS.iter().chain(crate::csig_db::CSIG_DB.iter()) {
+        if let Some(e) = csig(n) {
+            m.entry(n).or_insert(e); // csig() already prefers CSIGS; the first insert is that one
+        }
+    }
+    m.into_iter().collect()
+}
+
 /// Emit (asm, c) for the given (index, symbol) imports.
 pub fn emit(imports: &[(usize, String)]) -> (String, String) {
     let mut s = String::from("\t.intel_syntax noprefix\n\t.text\n");
     let mut c = String::from(
-        "#include \"aot.h\"\ntypedef struct { u32 gp, fp; void *ov, *rs; } aot_va;\nvoid aot_call_vaint(cpu_t *c, u64 target, u32 nfixed);\nvoid aot_call_fmt(cpu_t *c, u64 target, u32 fixed, u32 fmtreg, u32 objc_fmt);\nvoid aot_call_pairs(cpu_t *c, u64 target, u32 fixed, u32 dbl);\nvoid aot_msgsend(cpu_t *c, u64 target, u64 stret_target, int super2);\ntypedef struct csig_cache { const char *enc; void *sig; } csig_cache;\nvoid aot_call_csig(cpu_t *c, u64 target, csig_cache *cc);\nvoid aot_call_csig_va(cpu_t *c, u64 target, csig_cache *cc, u32 nfixed);\nvoid aot_fatal_call(cpu_t *c, const char *name);\nvoid aot_chkstk(cpu_t *c);\nvoid aot_tlv(cpu_t *c);\nvoid aot_call_swiftpk(cpu_t *c, u64 target, const unsigned short *pk, u32 n);\n",
+        "#include \"aot.h\"\ntypedef struct { u32 gp, fp; void *ov, *rs; } aot_va;\nvoid aot_call_vaint(cpu_t *c, u64 target, u32 nfixed);\nvoid aot_call_fmt(cpu_t *c, u64 target, u32 fixed, u32 fmtreg, u32 objc_fmt);\nvoid aot_call_valist(cpu_t *c, u64 target, u32 k, u32 flavor);\nvoid aot_call_vafmt(cpu_t *c, u64 fn, u32 n, u32 flavor);\nvoid aot_call_pairs(cpu_t *c, u64 target, u32 fixed, u32 dbl);\nvoid aot_msgsend(cpu_t *c, u64 target, u64 stret_target, int sup);\ntypedef struct csig_cache { const char *enc; void *sig; } csig_cache;\nvoid aot_call_csig(cpu_t *c, u64 target, csig_cache *cc);\nvoid aot_call_csig_va(cpu_t *c, u64 target, csig_cache *cc, u32 nfixed);\nvoid aot_fatal_call(cpu_t *c, const char *name);\nvoid aot_sret_callbacks(cpu_t *c);\nvoid aot_chkstk(cpu_t *c);\nvoid aot_longjmp(cpu_t *c, u32 how) __attribute__((noreturn));\nvoid aot_pthread_stack(cpu_t *c, u64 target, u32 how);\nvoid aot_jit_call(cpu_t *c, u64 target, u32 how);\nvoid aot_midi(cpu_t *c, u64 target, u32 how);\nvoid aot_tlv(cpu_t *c);\nvoid aot_ssl_cipher(cpu_t *c, u64 target, u32 how);\nvoid aot_call_swiftpk(cpu_t *c, u64 target, const unsigned short *pk, u32 n);\ntypedef struct { u64 w[3], arm; } aot_xstr;\nvoid aot_xstr_in(cpu_t *c, u32 reg, aot_xstr *s);\nvoid aot_xstr_out(aot_xstr *s, int back);\nu64 aot_xstr_ret(u64 s);\nu32 aot_xstr_static(cpu_t *c, u32 reg);\n",
     );
     for (i, name) in imports {
         let kind = classify(name);
@@ -637,8 +997,24 @@ pub fn emit(imports: &[(usize, String)]) -> (String, String) {
             Kind::Chkstk => {
                 let _ = writeln!(c, "void B_{i}(cpu_t *c) {{ aot_chkstk(c); }}");
             }
+            Kind::SetJmp(how) => {
+                let _ = writeln!(s, "\t.globl _B_{i}\n\t.p2align 4\n_B_{i}:\n\tmov esi, {how}\n\tjmp _aot_setjmp");
+            }
+            Kind::LongJmp(how) => {
+                let _ = writeln!(c, "void B_{i}(cpu_t *c) {{ aot_longjmp(c, {how}); }}");
+            }
+            Kind::SretCallbacks => {
+                let _ = writeln!(
+                    c,
+                    "void B_{i}(cpu_t *c) {{ extern char t_{i}[] __asm__({}); aot_sret_callbacks(c); aot_call_generic(c, (u64)t_{i}); }}",
+                    quote(name)
+                );
+            }
             Kind::Tlv => {
                 let _ = writeln!(c, "void B_{i}(cpu_t *c) {{ aot_tlv(c); }}");
+            }
+            Kind::SslCipher(how) => {
+                let _ = writeln!(c, "void B_{i}(cpu_t *c) {{ extern char t_{i}[] __asm__({}); aot_ssl_cipher(c, (u64)t_{i}, {how}); }}", quote(name));
             }
             Kind::RegArg(r) => {
                 let _ = writeln!(c, "void B_{i}(cpu_t *c) {{ {} }}", regarg_call(&format!("f_{i}"), &r));
@@ -650,13 +1026,13 @@ pub fn emit(imports: &[(usize, String)]) -> (String, String) {
                     quote(name)
                 );
             }
-            Kind::MsgSend { super2 } => {
-                let st = if super2 { "_objc_msgSendSuper2_stret" } else { "_objc_msgSend_stret" };
+            Kind::MsgSend(send) => {
+                let st = send.stret();
                 let _ = writeln!(
                     c,
                     "void B_{i}(cpu_t *c) {{ extern char t_{i}[] __asm__({}); extern char s_{i}[] __asm__(\"{st}\"); aot_msgsend(c, (u64)t_{i}, (u64)s_{i}, {}); }}",
                     quote(name),
-                    super2 as u8
+                    send as u8
                 );
             }
             Kind::TakesVaList(k) => {
@@ -665,6 +1041,18 @@ pub fn emit(imports: &[(usize, String)]) -> (String, String) {
                     "void B_{i}(cpu_t *c) {{ extern char t_{i}[] __asm__({}); aot_va va = {{ 48, 304, (void *)c->x[{k}], 0 }}; c->x[{k}] = (u64)&va; aot_call_generic(c, (u64)t_{i}); }}",
                     quote(name)
                 );
+            }
+            Kind::PthreadStack(how) => {
+                let _ = writeln!(c, "void B_{i}(cpu_t *c) {{ extern char t_{i}[] __asm__({}); aot_pthread_stack(c, (u64)t_{i}, {how}); }}", quote(name));
+            }
+            Kind::Jit(how) => {
+                let _ = writeln!(c, "void B_{i}(cpu_t *c) {{ extern char t_{i}[] __asm__({}); aot_jit_call(c, (u64)t_{i}, {how}); }}", quote(name));
+            }
+            Kind::VaListFmt(k, flavor) => {
+                let _ = writeln!(c, "void B_{i}(cpu_t *c) {{ extern char t_{i}[] __asm__({}); aot_call_valist(c, (u64)t_{i}, {k}, {flavor}); }}", quote(name));
+            }
+            Kind::Midi(how) => {
+                let _ = writeln!(c, "void B_{i}(cpu_t *c) {{ extern char t_{i}[] __asm__({}); aot_midi(c, (u64)t_{i}, {how}); }}", quote(name));
             }
             Kind::RetExt(e) => {
                 let ext = match e {
@@ -696,6 +1084,18 @@ pub fn emit(imports: &[(usize, String)]) -> (String, String) {
                     quote(name)
                 );
             }
+            Kind::CxxStr(sig, this) => {
+                let (pre, post) = string_conv(&sig, *i);
+                let (save, restore) = if this { ("u64 self = c->x[0]; ", " if (!CEXC(c)) c->x[0] = self;") } else { ("", "") };
+                let _ = writeln!(c, "void B_{i}(cpu_t *c) {{ extern char t_{i}[] __asm__({}); {save}{pre}aot_call_generic(c, (u64)t_{i});{post}{restore} }}", quote(name));
+            }
+            Kind::ReturnsThis => {
+                let _ = writeln!(
+                    c,
+                    "void B_{i}(cpu_t *c) {{ extern char t_{i}[] __asm__({}); u64 self = c->x[0]; aot_call_generic(c, (u64)t_{i}); if (!CEXC(c)) c->x[0] = self; }}",
+                    quote(name)
+                );
+            }
             Kind::VaFmt(n, f, flavor) => {
                 let _ = writeln!(
                     c,
@@ -711,6 +1111,9 @@ pub fn emit(imports: &[(usize, String)]) -> (String, String) {
                     quote(name),
                     dbl as u8
                 );
+            }
+            Kind::VaFmtVia(n, v, flavor) => {
+                let _ = writeln!(c, "void B_{i}(cpu_t *c) {{ extern char vf_{i}[] __asm__(\"_{v}\"); aot_call_vafmt(c, (u64)vf_{i}, {n}, {flavor}); }}");
             }
             Kind::VaList(n, v) => {
                 let params: Vec<String> = (0..n).map(|_| "u64".to_string()).collect();
@@ -920,6 +1323,27 @@ mod sret_tests {
         assert!(!returns_string("__ZNSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEE6appendEPKcm"));
         assert!(matches!(classify("__ZNSt3__19to_stringEd"), Kind::SretX8));
     }
+    #[test]
+    fn not_cxa() {
+        // a function that got its own result address and throws before it writes it leaves x8 unread at the call to
+        // __cxa_allocate_exception (Finder, Music, TV); a private C function behind a local wrapper still counts
+        assert!(!may_sret("___cxa_allocate_exception"));
+        assert!(!may_sret("___cxa_throw"));
+        assert!(may_sret("_TSUTransformMakeFree"));
+    }
+    #[test]
+    fn hinted_constructor_keeps_this() {
+        // a constructor whose call site looks like it returns a struct in memory: x0 is `this` before the shift and is
+        // put back after the call, as the ReturnsThis bridge does
+        let ctor = "__ZNSt3__16localeC1Ev";
+        let c = emit_hinted(&[(0, ctor.into(), Extra { sret: true, va_list: None })]);
+        let (save, shift, call, restore) = ("u64 self = c->x[0];", "c->x[0] = c->x[8];", "aot_call_generic(c, (u64)t_0);", "if (!CEXC(c)) c->x[0] = self;");
+        let at = |s: &str| c.find(s).unwrap_or_else(|| panic!("no {s:?} in {c}"));
+        assert!(at(save) < at(shift) && at(shift) < at(call) && at(call) < at(restore), "{c}");
+        // other hinted calls are unchanged
+        let c = emit_hinted(&[(0, "_TSUTransformMakeFree".into(), Extra { sret: true, va_list: None })]);
+        assert!(!c.contains("self"), "{c}");
+    }
 }
 
 #[cfg(test)]
@@ -928,6 +1352,7 @@ mod va_tests {
     #[test]
     fn sorted() {
         assert!(TAKES_VA_LIST.windows(2).all(|w| w[0].0 < w[1].0));
+        assert!(crate::variadic_db::C_TAKES_VA_LIST.windows(2).all(|w| w[0].0 < w[1].0));
         assert!(crate::variadic_db::C_VARIADIC.windows(2).all(|w| w[0].0 < w[1].0));
     }
     #[test]
@@ -943,9 +1368,50 @@ mod va_tests {
         assert!(matches!(classify("_sysmon_request_add_attributes"), Kind::VaInt(1)));
         // va_list consumers named with a leading underscore (launchd: __simple_vsnprintf(buf, n, fmt, ap))
         assert!(matches!(classify("__simple_vsnprintf"), Kind::TakesVaList(3)));
+        // from the SDK headers: dscl passes its own va_list to DirectoryService
+        assert!(matches!(classify("_dsBuildListFromStringsAllocV"), Kind::TakesVaList(3)));
+        assert!(matches!(classify("_xpc_string_create_with_format_and_arguments"), Kind::TakesVaList(1)));
+        // a va_list on the stack (vAEBuildAppleEvent's 11th argument) is not rewritten
+        assert!(!matches!(classify("_vAEBuildAppleEvent"), Kind::TakesVaList(_)));
         assert!(matches!(classify("__simple_vesprintf"), Kind::TakesVaList(3)));
         assert!(matches!(classify("__simple_vsprintf"), Kind::TakesVaList(2)));
         assert!(matches!(classify("__simple_vdprintf"), Kind::TakesVaList(2)));
+        // the setjmp family goes to the runtime's own (the bridge of a setjmp only jumps there)
+        assert!(matches!(classify("_setjmp"), Kind::SetJmp(0)));
+        assert!(matches!(classify("__setjmp"), Kind::SetJmp(1)));
+        assert!(matches!(classify("_sigsetjmp"), Kind::SetJmp(2)));
+        assert!(matches!(classify("__longjmp"), Kind::LongJmp(1)));
+        assert!(matches!(classify("_siglongjmp"), Kind::LongJmp(2)));
+        let (s, c) = emit(&[(3, "_setjmp".into()), (4, "_longjmp".into())]);
+        assert!(s.contains("_B_3:\n\tmov esi, 0\n\tjmp _aot_setjmp"), "{s}");
+        assert!(c.contains("void B_4(cpu_t *c) { aot_longjmp(c, 0); }"), "{c}");
+        // a thread's own stack bounds: the arm stack's
+        assert!(matches!(classify("_pthread_get_stackaddr_np"), Kind::PthreadStack(0)));
+        assert!(matches!(classify("_pthread_get_stacksize_np"), Kind::PthreadStack(1)));
+        // executable memory: refused to translated code
+        assert!(matches!(classify("_mmap"), Kind::Jit(0)));
+        assert!(matches!(classify("_mach_vm_protect"), Kind::Jit(2)));
+        assert!(matches!(classify("_pthread_jit_write_protect_supported_np"), Kind::Jit(3)));
+        // printf and scanf with a va_list or an unmarked format: the runtime reads the format (%L)
+        assert!(matches!(classify("_vsnprintf"), Kind::VaListFmt(3, 0)));
+        assert!(matches!(classify("_vsscanf_l"), Kind::VaListFmt(3, 4)));
+        assert!(matches!(classify("_NSLogv"), Kind::VaListFmt(1, 1)));
+        assert!(matches!(classify("_vwprintf"), Kind::VaListFmt(1, 5)));
+        assert!(matches!(classify("_sscanf"), Kind::VaFmtVia(2, "vsscanf", 4)));
+        assert!(matches!(classify("_printf"), Kind::VaFmtVia(1, "vprintf", 0)));
+        assert!(matches!(classify("_NSLog"), Kind::VaFmtVia(1, "NSLogv", 1)));
+        assert!(matches!(classify("_msgtracer_log_with_keys"), Kind::VaList(2, _)));
+        assert!(matches!(classify("_sscanf_l"), Kind::VaFmt(3, 2, 4)));
+        assert!(matches!(classify("_swprintf_l"), Kind::VaFmt(4, 3, 5)));
+        assert!(matches!(classify("_wscanf"), Kind::VaFmt(1, 0, 6)));
+        assert!(matches!(classify("_wprintf"), Kind::VaFmtVia(1, "vwprintf", 5)));
+        assert!(FMT_FAMILY.windows(2).all(|w| w[0].0 < w[1].0));
+        // CoreMIDI packet lists: arm64 spaces the packets out to 4 bytes
+        assert!(matches!(classify("_MIDISend"), Kind::Midi(0)));
+        assert!(matches!(classify("_MIDIPacketListAdd"), Kind::Midi(2)));
+        assert!(matches!(classify("_MIDIInputPortCreateWithBlock"), Kind::Midi(5)));
+        assert!(matches!(classify("_MIDISendEventList"), Kind::Generic));
+        assert!(MIDI.windows(2).all(|w| w[0].0 < w[1].0));
         assert!(matches!(classify("___ICAccessibilityStringForVariables"), Kind::VaInt(2)));
         assert!(matches!(classify("__PKEnumValueToString"), Kind::VaInt(3)));
         assert!(matches!(classify("_CFLogTest"), Kind::VaFmt(2, 1, 1)));
@@ -959,7 +1425,131 @@ mod va_tests {
         assert!(matches!(classify("_sandbox_check"), Kind::VaInt(3)));
         let Kind::CsigVa(enc, 3) = classify("_sandbox_check_by_audit_token") else { panic!("not a typed variadic") };
         assert!(enc.starts_with("i{audit_token_t=[8I]}^ci^v"), "{enc}");
+        assert!(matches!(classify("_sandbox_check_by_reference"), Kind::VaInt(3)));
+        assert!(matches!(classify("_sandbox_check_by_uniqueid"), Kind::VaInt(4)));
+        for (n, pre) in [("TCCAccessCheckAuditToken", "C^v{audit_token_t=[8I]}^v"), ("TCCAccessPreflightWithAuditToken", "i^v{audit_token_t=[8I]}^v")] {
+            let sig = csig(n).unwrap_or_else(|| panic!("{n} has no signature"));
+            assert_eq!(sig, pre, "{n}");
+        }
+        let k = "{audit_token_t=[8I]}";
+        for (n, sig) in [("SLSTransactionSetWindowTransform", "v^viii"), ("SLSTransactionSetSpaceTransform", "v^vqi"),
+                         ("SLSTransactionSetWindowTransform3D", "v^vi"), ("SLSTransactionSetWindowLockedBoundsAtPlace", "v^vii")] {
+            assert!(csig(n).unwrap().starts_with(sig), "{n}");
+        }
+        assert_eq!(csig("proc_signal_delegate").unwrap(), format!("i{k}{k}i"));
+        assert_eq!(csig("proc_terminate_delegate").unwrap(), format!("i{k}{k}^v"));
+        assert!(csig("CAColorMatrixConcat").unwrap().starts_with("{CAColorMatrix="));
         let c = emit(&[(0, "_sandbox_check_by_audit_token".into())]).1;
         assert!(c.contains("aot_call_csig_va(c, (u64)t_0, &cs_0, 3)"), "{c}");
+    }
+    #[test]
+    fn message_sends_keep_their_registers() {
+        // objc2's msg_send![super(this), initWithTitle:action:keyEquivalent:] calls plain objc_msgSendSuper with the
+        // arguments in x2..x4; as a VaInt bridge they were read from the stack and AppKit asserted "aString != nil"
+        assert!(matches!(classify("_objc_msgSend"), Kind::MsgSend(Dispatch::Plain)));
+        assert!(matches!(classify("_objc_msgSendSuper2"), Kind::MsgSend(Dispatch::Super2)));
+        assert!(matches!(classify("_objc_msgSendSuper"), Kind::MsgSend(Dispatch::Super)));
+        let c = emit(&[(0, "_objc_msgSendSuper".into())]).1;
+        assert!(c.contains("__asm__(\"_objc_msgSendSuper_stret\"); aot_msgsend(c, (u64)t_0, (u64)s_0, 2)"), "{c}");
+        // the rest of the family (x86-only stret/fpret variants, forwarders) passes registers through as they are
+        for n in ["_objc_msgSend_stret", "_objc_msgSendSuper_stret", "_objc_msgSendSuper2_stret", "_objc_msgSend_fpret", "_objc_msgSend_fp2ret", "__objc_msgForward"] {
+            assert!(matches!(classify(n), Kind::Generic), "{n}");
+        }
+        assert!(!crate::variadic_db::C_VARIADIC.iter().any(|e| e.0.trim_start_matches('_').starts_with("objc_msg")));
+    }
+    #[test]
+    fn struct_returning_callbacks() {
+        // mds's path filter: SpotlightIndex (x86) passes its 32-byte result as a hidden first argument
+        assert!(matches!(classify("_SIPathFilterCreate"), Kind::SretCallbacks));
+        assert!(!is_generic("_SIPathFilterCreate"));
+        let c = emit(&[(0, "_SIPathFilterCreate".into())]).1;
+        assert!(c.contains("aot_sret_callbacks(c); aot_call_generic(c, (u64)t_0);"), "{c}");
+    }
+}
+
+#[cfg(test)]
+mod bundle_csig_tests {
+    use super::*;
+    /// the entries taken over from the bundle branch resolve to typed calls with their by-value aggregates
+    #[test]
+    fn bundle_entries_resolve() {
+        let k = "{audit_token_t=[8I]}";
+        for (n, pre) in [("SLSTransactionSetWindowTransform", "v^viii{CGAffineTransform="), ("SLSTransactionSetSpaceTransform", "v^vqi{CGAffineTransform="),
+                         ("SLSTransactionSetWindowTransform3D", "v^vi{CATransform3D="), ("SLSTransactionSetWindowLockedBoundsAtPlace", "v^vii")] {
+            assert!(csig(n).unwrap().starts_with(pre), "{n}: {:?}", csig(n));
+        }
+        assert_eq!(csig("proc_signal_delegate").unwrap(), format!("i{k}{k}i"));
+        assert_eq!(csig("proc_terminate_delegate").unwrap(), format!("i{k}{k}^v"));
+        assert!(csig("CAColorMatrixConcat").unwrap().starts_with("{CAColorMatrix="));
+        assert_eq!(csig("CPCopyBundleIdentifierAndTeamFromAuditToken").unwrap(), format!("C^v^v{k}"));
+        assert_eq!(csig("TCCCreateIndirectObjectIdentityFromAuditToken").unwrap(), format!("^v{k}"));
+        // main's entries win where both branches had one: the token first for the sandbox checks
+        assert!(csig("sandbox_check_network").unwrap().starts_with(&format!("i{k}")));
+    }
+}
+
+#[cfg(test)]
+mod skylight_csig_tests {
+    use super::*;
+    /// private SkyLight calls with geometry by value are typed, for direct imports and for dlsym'd pointers (icsig)
+    #[test]
+    fn skylight_geometry() {
+        let a = "{CGAffineTransform=dddddd}";
+        for (n, e) in [
+            ("SLSWindowIteratorGetBounds", format!("{RECT}^v")),
+            ("SLSCopyBestManagedDisplayForRect", format!("^vi{RECT}")),
+            ("CGSCopyBestManagedDisplayForRect", format!("^vi{RECT}")),
+            ("SLSCopyBestManagedDisplayForPoint", format!("^vi{PT}")),
+            ("CGSCopyBestManagedDisplayForPoint", format!("^vi{PT}")),
+            ("SLSSetWindowTransform", format!("iiI{a}")),
+            ("CGSSetWindowTransform", format!("iiI{a}")),
+        ] {
+            assert_eq!(csig(n).as_deref(), Some(e.as_str()), "{n}");
+            assert!(matches!(classify(&format!("_{n}")), Kind::Csig(ref c) if *c == e), "{n}");
+            let ic = icsig_entries();
+            assert!(ic.iter().any(|(m, c)| *m == n && *c == e), "{n} not in the indirect-call table");
+        }
+        // the table is searched in strcmp order at run time
+        let ic = icsig_entries();
+        assert!(ic.windows(2).all(|w| w[0].0.as_bytes() < w[1].0.as_bytes()));
+    }
+}
+
+#[cfg(test)]
+mod string_tests {
+    use super::*;
+    #[test]
+    fn converts_around_the_call() {
+        note_imports(["__ZN8SaClientD1Ev"]);
+        let set = "__ZN8SaClient10setHandlerERKNSt3__112basic_stringIcNS0_11char_traitsIcEENS0_9allocatorIcEEEEi";
+        let ctor = "__ZN8SaClientC1ENSt3__112basic_stringIcNS0_11char_traitsIcEENS0_9allocatorIcEEEE";
+        let dec = "__ZNK8SaClient8decorateERNSt3__112basic_stringIcNS0_11char_traitsIcEENS0_9allocatorIcEEEE";
+        let name = "__ZNK19CLConnectionMessage4nameEv";
+        assert!(matches!(classify(ctor), Kind::CxxStr(_, true)));
+        assert!(!is_generic(set) && !is_generic(name));
+        let c = emit(&[(0, set.into()), (1, ctor.into()), (2, dec.into()), (3, name.into())]).1;
+        let x86 = |i: usize| format!("aot_xstr xs[1] = {{{{{{0}}}}}}; int x86 = !aot_is_entry((u64)t_{i}); if (x86) {{ ");
+        assert!(c.contains(&format!("{}u32 st = aot_xstr_static(c, 1); aot_xstr_in(c, 1 - st, &xs[0]); }} aot_call_generic(c, (u64)t_0); aot_xstr_out(&xs[0], 0); }}", x86(0))), "{c}");
+        assert!(c.contains(&format!("u64 self = c->x[0]; {}aot_xstr_in(c, 1, &xs[0]); }} aot_call_generic(c, (u64)t_1); aot_xstr_out(&xs[0], 1); if (!CEXC(c)) c->x[0] = self; }}", x86(1))), "{c}");
+        assert!(c.contains("aot_call_generic(c, (u64)t_2); aot_xstr_out(&xs[0], 1); }"), "{c}");
+        assert!(c.contains(&format!("{}}} aot_call_generic(c, (u64)t_3); if (x86 && !CEXC(c)) c->x[0] = aot_xstr_ret(c->x[0]); }}", x86(3))), "{c}");
+        // a call site that also passes a result address: the strings first, in their arm registers
+        let h = emit_hinted(&[(0, set.into(), Extra { sret: true, va_list: None })]);
+        assert!(h.contains("aot_xstr_in(c, 1 - st, &xs[0]); } if (!aot_is_entry((u64)t_0))"), "{h}");
+        assert!(h.contains("aot_call_generic(c, (u64)t_0); aot_xstr_out(&xs[0], 0); }"), "{h}");
+    }
+}
+
+#[cfg(test)]
+mod va_table_tests {
+    /// VA_INT overrides the generated prototype table, so a name in both must agree on the fixed count.
+    /// execl at 1 instead of 2 dropped argv[0] of every child (vsdbutil -> mount: no volume ownership).
+    #[test]
+    fn hand_table_agrees_with_prototypes() {
+        for &(name, n) in super::VA_INT {
+            if let Ok(i) = crate::variadic_db::C_VARIADIC.binary_search_by(|e| e.0.cmp(name)) {
+                assert_eq!(crate::variadic_db::C_VARIADIC[i].1 as usize, n, "{name}");
+            }
+        }
     }
 }

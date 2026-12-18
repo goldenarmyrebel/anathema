@@ -18,8 +18,8 @@ mod uefi_app {
     use alloc::string::String;
     use alloc::vec::Vec;
     use anathema_xboot::acpi::{
-        append_table_to_xsdt, build_amd_cpu_ssdt, check_file_table, scan_aml_for_cpus, update_rsdp_xsdt,
-        xsdt_block_len, xsdt_with_tables,
+        append_table_to_xsdt, build_amd_cpu_ssdt, save_firmware_tables, saved_table_name, scan_aml_for_cpus,
+        tables_to_add, update_rsdp_xsdt, xsdt_block_len, xsdt_with_tables, TableDir,
     };
     use anathema_xboot::boot_data::{
         align_up, build_fake_system_table, finalize_boot_args_mmap, gop_framebuffer_base, init_boot_args, pages,
@@ -28,6 +28,8 @@ mod uefi_app {
         DEFAULT_ARGS,
     };
     use anathema_xboot::dt::{boot_uuid_arg, build_device_tree_with_display_props, display_pci_path, usb_map_node};
+    use anathema_xboot::fwcfg;
+    use anathema_xboot::fwvars;
     use anathema_xboot::usbmap;
     use anathema_xboot::tco;
     use anathema_xboot::xhci;
@@ -48,11 +50,12 @@ mod uefi_app {
         LOADKEXTS_PLACEHOLDER, MARKER_CAVE_MAX, Patch, PatchOutcome, AMD_BACK_PA, AMD_CAVE_PA, AMD_PATCHES,
         AMD_SITE_PA, CP2_PA, DEBUG_BUF_BASE_PA, DEBUG_BUF_INIT_VA, LOG_AREA_LEN, LOG_AREA_MAGIC, LOG_HDR_LEN, LOG_AREA_PA, LOG_PANIC_LEN, LOG_RING_LEN, LOG_SERIAL_LEN, KPUTC_CAVE_PA, KPUTC_SITE_BYTES, KPUTC_SITE_PA, PE_KPUTC_PA, build_kputc_cave, kputc_site_patch, MSGBUF_PA, MSG_MAGIC, CPUID_FAMILY_PA, CPUID_MODEL_PA, CPUID_STEPPING_PA, CP_INIT_PA,
         CP_PA, CP_TEXT_INIT_PA, EARLY_VM_PATCHES, FIXED_LOCATOR_PA, AMFI_STANDIN_PATCHES, CSR_INTERNAL_PATCHES, KEXTD_BUSY_PATCHES, LOAD_INIT_PA, LOG_PA,
-        MARKER_MAGIC, NOKEXT_PATCHES, TSC_RATIO_SITE_PA, VM_MAP_EXEC_PA, WORK_INTERVAL_PATCHES,
+        MARKER_MAGIC, NOKEXT_PATCHES, PLATFORM_UUID_DONE_PA, TSC_RATIO_SITE_PA, vm_patches, VM_MAP_EXEC_PA, WORK_INTERVAL_PATCHES,
     };
     use core::arch::asm;
     use uefi::boot::{self, AllocateType, MemoryType};
     use uefi::fs::FileSystem;
+    use uefi::proto::media::file::{Directory, File, FileAttribute, FileHandle, FileInfo, FileMode};
     use uefi::mem::memory_map::MemoryMap;
     use uefi::prelude::*;
     use uefi::{cstr16, print, println};
@@ -151,17 +154,12 @@ mod uefi_app {
             let d32 = fadt.get(40..44).map(|b| u32::from_le_bytes(b.try_into().unwrap()) as u64).unwrap_or(0);
             let at = if x != 0 { x } else { d32 };
             if at != 0 {
-                out.push((String::from("DSDT"), unsafe { acpi_table(at) }));
+                out.push((String::from("DSDT.aml"), unsafe { acpi_table(at) }));
             }
         }
         for t in acpi_xsdt_tables().into_iter().filter(|t| &t[..4] == b"SSDT") {
-            let id: String = t[16..24]
-                .iter()
-                .filter(|c| c.is_ascii_alphanumeric() || **c == b'_' || **c == b'-')
-                .map(|&c| c as char)
-                .collect();
-            let n = out.len() - out.iter().take_while(|o| o.0 == "DSDT").count();
-            out.push((alloc::format!("SSDT-{}-{}", n, id), t));
+            let n = out.iter().filter(|o| o.0 != "DSDT.aml").count();
+            out.push((saved_table_name(t, n), t));
         }
         out
     }
@@ -396,44 +394,329 @@ mod uefi_app {
         (counted > 0).then(|| counted * tsc_hz / (t1 - t0))
     }
 
+    struct EspDir<'a> {
+        fs: &'a mut FileSystem,
+        dir: &'static str,
+    }
+
+    impl EspDir<'_> {
+        fn file(&self, name: &str) -> Result<uefi::fs::PathBuf, String> {
+            let p = alloc::format!("{}\\{}", self.dir, name);
+            uefi::CString16::try_from(p.as_str()).map(uefi::fs::PathBuf::from).map_err(|_| String::from("bad name"))
+        }
+    }
+
+    impl TableDir for EspDir<'_> {
+        fn path(&self) -> &str {
+            self.dir
+        }
+        fn names(&mut self) -> Vec<String> {
+            let Ok(dir) = uefi::CString16::try_from(self.dir) else { return Vec::new() };
+            match self.fs.read_dir(dir.as_ref() as &uefi::CStr16) {
+                Ok(d) => d.flatten().filter(|i| i.is_regular_file()).map(|i| String::from(i.file_name())).collect(),
+                Err(_) => Vec::new(),
+            }
+        }
+        fn read(&mut self, name: &str) -> Option<Vec<u8>> {
+            self.fs.read(self.file(name).ok()?).ok()
+        }
+        fn write(&mut self, name: &str, data: &[u8]) -> Result<(), String> {
+            let dir = uefi::CString16::try_from(self.dir).map_err(|_| String::from("bad name"))?;
+            self.fs.create_dir_all(dir.as_ref() as &uefi::CStr16).map_err(|e| alloc::format!("{}", e))?;
+            self.fs.write(self.file(name)?, data).map_err(|e| alloc::format!("{}", e))
+        }
+        fn remove(&mut self, name: &str) -> Result<(), String> {
+            self.fs.remove_file(self.file(name)?).map_err(|e| alloc::format!("{}", e))
+        }
+    }
+
+    // \anathema\firmware-acpi\variables.txt: the numbers the tables keep in reserved memory. returns a line for the log
+    fn save_firmware_variables(dir: &mut EspDir, tables: &[(String, &'static [u8])]) -> String {
+        let Ok(mm) = boot::memory_map(MemoryType::LOADER_DATA) else {
+            return String::from("firmware variables: no memory map, nothing read");
+        };
+        // RAM the firmware kept: ACPI's two kinds, and "reserved" where it is cacheable and below the end of the RAM
+        // under 4 GiB. above that, reserved ranges are devices, and reading a device can do things
+        let ram_end = mm
+            .entries()
+            .filter(|e| matches!(e.ty, MemoryType::CONVENTIONAL | MemoryType::BOOT_SERVICES_DATA | MemoryType::LOADER_DATA))
+            .map(|e| e.phys_start + e.page_count * 4096)
+            .filter(|&e| e <= 1 << 32)
+            .max()
+            .unwrap_or(0);
+        let mut spans: Vec<(u64, u64)> = mm
+            .entries()
+            .filter(|e| match e.ty {
+                MemoryType::ACPI_NON_VOLATILE | MemoryType::ACPI_RECLAIM => true,
+                MemoryType::RESERVED => {
+                    e.att.contains(uefi::mem::memory_map::MemoryAttribute::WRITE_BACK) && e.phys_start < ram_end
+                }
+                _ => false,
+            })
+            .map(|e| (e.phys_start, e.phys_start + e.page_count * 4096))
+            .collect();
+        spans.sort_unstable();
+        let may_read = |base: u64, len: u64| {
+            let mut at = base;
+            for &(start, end) in &spans {
+                if start <= at && at < end {
+                    at = end;
+                }
+            }
+            base.checked_add(len).is_some_and(|end| at >= end)
+        };
+        let mut read = |at: u64, buf: &mut [u8]| {
+            for (i, b) in buf.iter_mut().enumerate() {
+                *b = unsafe { core::ptr::read_volatile((at + i as u64) as *const u8) };
+            }
+        };
+        let refs: Vec<&[u8]> = tables.iter().map(|t| t.1).collect();
+        let (ids, unknown) = pc_identifiers();
+        let text = fwvars::list(&refs, &may_read, &mut read, &ids, unknown);
+        match dir.write("variables.txt", text.as_bytes()) {
+            Ok(()) => alloc::format!(
+                "firmware variables: {} values from {} regions in \\anathema\\firmware-acpi\\variables.txt",
+                text.lines().filter(|l| !l.starts_with('#') && !l.starts_with("region")).count(),
+                text.lines().filter(|l| l.starts_with("region")).count()
+            ),
+            Err(e) => alloc::format!("firmware variables: not saved: {}", e),
+        }
+    }
+
+    // the SMBIOS structures (without the entry point), 3.0 table first
+    fn smbios_table() -> Option<&'static [u8]> {
+        use uefi::table::cfg::ConfigTableEntry;
+        let table = uefi::system::with_config_table(|t| {
+            let find = |g| t.iter().find(|e| e.guid == g).map(|e| e.address as usize);
+            unsafe {
+                if let Some(p) = find(ConfigTableEntry::SMBIOS3_GUID) {
+                    let at = core::ptr::read_unaligned((p + 16) as *const u64);
+                    Some((at, core::ptr::read_unaligned((p + 12) as *const u32) as usize))
+                } else {
+                    find(ConfigTableEntry::SMBIOS_GUID).map(|p| {
+                        let at = core::ptr::read_unaligned((p + 24) as *const u32) as u64;
+                        (at, core::ptr::read_unaligned((p + 22) as *const u16) as usize)
+                    })
+                }
+            }
+        });
+        let (at, len) = table.filter(|t| t.0 != 0 && t.1 <= 0x10_0000)?;
+        Some(unsafe { core::slice::from_raw_parts(at as *const u8, len) })
+    }
+
+    // what identifies this pc: serial numbers and uuid from smbios, the network cards' addresses. and how many network
+    // cards have an address that neither the firmware's driver nor the card's serial number tells
+    fn pc_identifiers() -> (Vec<Vec<u8>>, usize) {
+        use uefi::proto::network::snp::SimpleNetwork;
+        let mut ids = Vec::new();
+        if let Some(t) = smbios_table() {
+            ids.extend(fwvars::smbios_identifiers(t));
+        }
+        let mut from_drivers = Vec::new();
+        for h in boot::find_handles::<SimpleNetwork>().unwrap_or_default() {
+            // shared: the firmware's network stack keeps using it
+            let params = boot::OpenProtocolParams { handle: h, agent: boot::image_handle(), controller: None };
+            if let Ok(n) = unsafe { boot::open_protocol::<SimpleNetwork>(params, boot::OpenProtocolAttributes::GetProtocol) } {
+                from_drivers.push(n.mode().current_address.0[..6].to_vec());
+                from_drivers.push(n.mode().permanent_address.0[..6].to_vec());
+            }
+        }
+        from_drivers.retain(|s: &Vec<u8>| s.iter().any(|&b| b != s[0]));
+        let (mut cards, mut unknown) = (Vec::new(), 0usize);
+        if let Some((ecam, first, last)) = acpi_find(b"MCFG").and_then(xhci::mcfg_segment0) {
+            for config in unsafe { xhci::network_cards(ecam, first, last) } {
+                match fwvars::network_address(config) {
+                    Some(a) => cards.push(a),
+                    None => unknown += 1,
+                }
+            }
+        }
+        // an address only a driver told belongs to one of the cards without a serial number
+        let mut extra: Vec<&Vec<u8>> = from_drivers.iter().filter(|a| !cards.contains(a)).collect();
+        extra.sort();
+        extra.dedup();
+        let unknown = unknown.saturating_sub(extra.len());
+        ids.extend(cards);
+        ids.extend(from_drivers);
+        (ids, unknown)
+    }
+
+    // EFI_PCI_IO_PROTOCOL, only as far as GetLocation (the 15th function): uefi 0.42 has no wrapper for it
+    #[repr(C)]
+    #[uefi::proto::unsafe_protocol("4cf5b200-68b8-4ca5-9eec-b23e3f50029a")]
+    struct PciIoLocation {
+        before: [usize; 14],
+        get_location: unsafe extern "efiapi" fn(*mut PciIoLocation, *mut usize, *mut usize, *mut usize, *mut usize) -> Status,
+    }
+
+    // config space dword through ports 0xcf8/0xcfc, for machines without an MCFG (QEMU's pc machine)
+    unsafe fn cf8_read32(bus: u8, dev: u8, func: u8, off: u8) -> u32 {
+        let addr = 0x8000_0000u32 | (bus as u32) << 16 | (dev as u32) << 11 | (func as u32) << 8 | (off as u32 & 0xfc);
+        let v: u32;
+        asm!("out dx, eax", in("dx") 0xcf8u16, in("eax") addr, options(nomem, nostack));
+        asm!("in eax, dx", out("eax") v, in("dx") 0xcfcu16, options(nomem, nostack));
+        v
+    }
+
+    // \anathema\hwdump.txt (when \anathema\xhwdump exists): what hardware this pc has, for the driver coverage check
+    // (docs/driver-coverage.md). Only reads: config space, usb controllers' capability registers, the firmware's
+    // usb io handles, smbios and acpi headers. Returns a line for the log.
+    fn hw_dump(fs: &mut FileSystem) -> String {
+        use anathema_xboot::hwdump::{self, Dump, PciFunction, UsbController, UsbDevice, UsbInterface};
+        use uefi::proto::device_path::DevicePath;
+        use uefi::proto::usb::io::UsbIo;
+        let mut d = Dump { source: "xboot", cpu: Some(cpu_brand()), ..Default::default() };
+        match smbios_table() {
+            Some(t) => d.system = hwdump::smbios_system(t),
+            None => d.notes.push(String::from("no SMBIOS table")),
+        }
+        // pci: every function of segment 0
+        let mcfg = acpi_find(b"MCFG").and_then(xhci::mcfg_segment0);
+        // config space in dwords only (ECAM takes no wider access), and only the id dword where nothing answers
+        let read32 = |b: u8, dv: u8, f: u8, off: u8| -> u32 {
+            match mcfg {
+                Some((ecam, first, last)) if b >= first && b <= last => unsafe {
+                    core::ptr::read_volatile((xhci::cfg_addr(ecam, first, b, dv, f) + off as u64) as *const u32)
+                },
+                Some(_) => u32::MAX,
+                None => unsafe { cf8_read32(b, dv, f, off) },
+            }
+        };
+        let read_cfg = |b: u8, dv: u8, f: u8| -> Vec<u8> {
+            if read32(b, dv, f, 0) & 0xffff == 0xffff {
+                return alloc::vec![0xff; 0x100];
+            }
+            (0..64u8).flat_map(|i| read32(b, dv, f, i * 4).to_le_bytes()).collect()
+        };
+        let (first, last) = mcfg.map(|m| (m.1, m.2)).unwrap_or((0, 255));
+        if mcfg.is_none() {
+            d.notes.push(String::from("no MCFG table: config space read through ports 0xcf8/0xcfc"));
+        }
+        for b in first..=last {
+            for dv in 0..32u8 {
+                for f in 0..8u8 {
+                    let cfg = read_cfg(b, dv, f);
+                    let Some(p) = PciFunction::from_config(b, dv, f, &cfg) else {
+                        if f == 0 {
+                            break;
+                        }
+                        continue;
+                    };
+                    d.pci.push(p);
+                    if f == 0 && p.header_type & 0x80 == 0 {
+                        break;
+                    }
+                }
+            }
+        }
+        // usb controllers: port counts from their capability registers (memory bars only, decoding on)
+        for p in d.pci.iter().filter(|p| p.class >> 8 == 0x0c03) {
+            let cfg = read_cfg(p.bus, p.dev, p.func);
+            let r32 = |o: usize| u32::from_le_bytes(cfg[o..o + 4].try_into().unwrap());
+            let kind = hwdump::usb_kind(p.class as u8);
+            let (cmd, bar0) = (r32(4) as u16, r32(0x10));
+            let base = if bar0 & 6 == 4 { (bar0 as u64 & !0xf) | (r32(0x14) as u64) << 32 } else { bar0 as u64 & !0xf };
+            let mut c = UsbController { pci: (p.bus, p.dev, p.func), kind, ports: None, protocols: Vec::new() };
+            if bar0 & 1 == 0 && base != 0 && cmd & 2 != 0 {
+                let rd = |o: u32| unsafe { core::ptr::read_volatile((base + o as u64) as *const u32) };
+                match kind {
+                    "xhci" => {
+                        c.ports = Some(rd(4) >> 24);
+                        c.protocols = usbmap::xhci_protocols(rd(0x10) >> 16, &mut |o| rd(o));
+                    }
+                    "ehci" => c.ports = Some(rd(4) & 0xf),
+                    "ohci" => c.ports = Some(rd(0x48) & 0xff),
+                    _ => {}
+                }
+            }
+            d.usb_controllers.push(c);
+        }
+        // usb devices the firmware enumerated: one usb io handle per interface
+        let handles = boot::find_handles::<UsbIo>().unwrap_or_default();
+        d.notes.push(alloc::format!(
+            "usb: {} interfaces the firmware enumerated; firmware may skip devices it has no driver for, so a missing device is not proof",
+            handles.len()
+        ));
+        for h in handles {
+            let params = boot::OpenProtocolParams { handle: h, agent: boot::image_handle(), controller: None };
+            let Ok(mut io) = (unsafe { boot::open_protocol::<UsbIo>(params, boot::OpenProtocolAttributes::GetProtocol) }) else {
+                continue;
+            };
+            let Ok(dp) = (unsafe { boot::open_protocol::<DevicePath>(params, boot::OpenProtocolAttributes::GetProtocol) }) else {
+                continue;
+            };
+            let raw: Vec<u8> = dp.node_iter().flat_map(|n| {
+                let p = n as *const _ as *const u8;
+                let len = n.length() as usize;
+                unsafe { core::slice::from_raw_parts(p, len) }.to_vec()
+            }).collect();
+            let Some((ports, _)) = hwdump::usb_ports_from_device_path(&raw) else { continue };
+            // the pci controller: the nearest handle on the path with pci io
+            let mut path: &DevicePath = &dp;
+            let controller = boot::locate_device_path::<PciIoLocation>(&mut path).ok().and_then(|ch| {
+                let params = boot::OpenProtocolParams { handle: ch, agent: boot::image_handle(), controller: None };
+                let mut pio = unsafe { boot::open_protocol::<PciIoLocation>(params, boot::OpenProtocolAttributes::GetProtocol) }.ok()?;
+                let (mut seg, mut bus, mut dev, mut func) = (0usize, 0usize, 0usize, 0usize);
+                let me: *mut PciIoLocation = &mut *pio;
+                let st = unsafe { ((*me).get_location)(me, &mut seg, &mut bus, &mut dev, &mut func) };
+                st.is_success().then_some((bus as u8, dev as u8, func as u8))
+            });
+            let Some(controller) = controller else { continue };
+            let (Ok(dd), Ok(id)) = (io.device_descriptor(), io.interface_descriptor()) else { continue };
+            let iface = UsbInterface {
+                number: id.interface_number,
+                class: id.interface_class,
+                subclass: id.interface_subclass,
+                protocol: id.interface_protocol,
+            };
+            let known = d.usb.iter().any(|u| u.controller == controller && u.ports == ports);
+            let mut dev = UsbDevice {
+                controller,
+                ports,
+                vendor: dd.id_vendor,
+                product: dd.id_product,
+                bcd_device: dd.bcd_device,
+                bcd_usb: dd.bcd_usb,
+                class: dd.device_class,
+                subclass: dd.device_subclass,
+                protocol: dd.device_protocol,
+                ..Default::default()
+            };
+            // names only, never str_serial_number
+            if !known {
+                let lang = io.supported_languages().ok().and_then(|l| l.first().copied()).unwrap_or(0x0409);
+                let mut text = |i: u8| {
+                    (i != 0).then(|| io.string_descriptor(lang, i).ok().map(|s| alloc::format!("{}", &*s))).flatten()
+                };
+                dev.manufacturer = text(dd.str_manufacturer);
+                dev.product_name = text(dd.str_product);
+            }
+            hwdump::add_usb_interface(&mut d.usb, dev, iface);
+        }
+        d.usb.sort_by(|a, b| (a.controller, &a.ports).cmp(&(b.controller, &b.ports)));
+        // acpi: the xsdt's tables and the dsdt behind the fadt, headers only
+        let mut tables = acpi_xsdt_tables();
+        if let Some(dsdt) = acpi_aml_tables().into_iter().find(|t| t.0 == "DSDT.aml") {
+            tables.push(dsdt.1);
+        }
+        d.acpi = hwdump::acpi_headers(&tables);
+        let text = hwdump::render(&d);
+        match fs.write(cstr16!("\\anathema\\hwdump.txt"), text.as_bytes()) {
+            Ok(()) => alloc::format!(
+                "hwdump: {} pci functions, {} usb controllers, {} usb devices, {} acpi tables in \\anathema\\hwdump.txt",
+                d.pci.len(),
+                d.usb_controllers.len(),
+                d.usb.len(),
+                d.acpi.len()
+            ),
+            Err(e) => alloc::format!("hwdump: not saved: {}", e),
+        }
+    }
+
     // every \anathema\acpi\*.aml on the boot volume joins the firmware's tables, in name order: machine-specific
     // SSDTs (a device macos wants, a rename) without a loader change. returns what it did, for the boot log.
     fn add_file_acpi_tables(fs: &mut FileSystem) -> String {
-        let mut names: Vec<String> = match fs.read_dir(cstr16!("\\anathema\\acpi")) {
-            Ok(dir) => dir
-                .flatten()
-                .filter(|i| i.is_regular_file())
-                .map(|i| String::from(i.file_name()))
-                .filter(|n| n.to_ascii_lowercase().ends_with(".aml"))
-                .collect(),
-            Err(_) => return String::new(),
-        };
-        names.sort();
-        let mut note = String::new();
-        let mut tables: Vec<Vec<u8>> = Vec::new();
-        for n in names {
-            let path = alloc::format!("\\anathema\\acpi\\{}", n);
-            let full = tables.len() == 16;
-            let data = uefi::CString16::try_from(path.as_str())
-                .ok()
-                .and_then(|p| fs.read(p.as_ref() as &uefi::CStr16).ok())
-                .ok_or("cannot read")
-                .and_then(|d| if full { Err("more than 16 tables") } else { check_file_table(&d).map(|_| d) });
-            match data {
-                Ok(d) => {
-                    note.push_str(&alloc::format!(
-                        "acpi: table {} from {}, {} bytes, oem {} {}\n",
-                        String::from_utf8_lossy(&d[..4]),
-                        path,
-                        d.len(),
-                        String::from_utf8_lossy(&d[10..16]),
-                        String::from_utf8_lossy(&d[16..24]).trim_end_matches('\0')
-                    ));
-                    tables.push(d);
-                }
-                Err(why) => note.push_str(&alloc::format!("acpi: {} left out: {}\n", path, why)),
-            }
-        }
+        let (tables, mut note) = tables_to_add(&mut EspDir { fs, dir: "\\anathema\\acpi" });
         if !tables.is_empty() {
             let refs: Vec<&[u8]> = tables.iter().map(|t| t.as_slice()).collect();
             let done = unsafe { acpi_rsdp().and_then(|r| add_acpi_tables(r, &refs)) };
@@ -808,6 +1091,31 @@ mod uefi_app {
         alloc::vec![0u8; 0x2000]
     }
 
+    /// QEMU fw_cfg's selector and data ports; only used after fwcfg::qemu_signs said yes
+    struct FwCfgPorts;
+    impl fwcfg::Ports for FwCfgPorts {
+        fn select(&mut self, key: u16) {
+            unsafe { asm!("out dx, ax", in("dx") fwcfg::SELECTOR_PORT, in("ax") key, options(nomem, nostack)) };
+        }
+        fn read_byte(&mut self) -> u8 {
+            let v: u8;
+            unsafe { asm!("in al, dx", out("al") v, in("dx") fwcfg::DATA_PORT, options(nomem, nostack)) };
+            v
+        }
+    }
+
+    /// CPUID vendor signatures at 0x40000000 and 0x40000100 (KVM moves its own there when it also offers Hyper-V's)
+    fn hv_vendors() -> [[u8; 12]; 2] {
+        [0x4000_0000u32, 0x4000_0100].map(|leaf| {
+            let r = core::arch::x86_64::__cpuid(leaf);
+            let mut v = [0u8; 12];
+            v[..4].copy_from_slice(&r.ebx.to_le_bytes());
+            v[4..8].copy_from_slice(&r.ecx.to_le_bytes());
+            v[8..].copy_from_slice(&r.edx.to_le_bytes());
+            v
+        })
+    }
+
     /// PCI config through ports 0xcf8/0xcfc for the LPC bridge at 0:31:0, plus port and mmio access for the iTCO
     struct LpcHw;
     impl tco::Hw for LpcHw {
@@ -970,7 +1278,7 @@ mod uefi_app {
         }
     }
 
-    fn cpu_summary() -> String {
+    fn cpu_brand() -> String {
         // unsafe before rust 1.86, safe after: the wrapper builds on both
         #[allow(unused_unsafe)]
         let __cpuid = |leaf: u32| unsafe { core::arch::x86_64::__cpuid(leaf) };
@@ -981,7 +1289,13 @@ mod uefi_app {
                 brand.extend_from_slice(&v.to_le_bytes());
             }
         }
-        let brand: String = String::from_utf8_lossy(&brand).trim_matches(char::from(0)).trim().into();
+        String::from_utf8_lossy(&brand).trim_matches(char::from(0)).trim().into()
+    }
+
+    fn cpu_summary() -> String {
+        #[allow(unused_unsafe)]
+        let __cpuid = |leaf: u32| unsafe { core::arch::x86_64::__cpuid(leaf) };
+        let brand = cpu_brand();
         let r1 = __cpuid(1);
         let base = (r1.eax >> 8) & 0xf;
         let family = base + if base == 0xf { (r1.eax >> 20) & 0xff } else { 0 };
@@ -1109,7 +1423,7 @@ mod uefi_app {
         com1("anathema-xboot: ");
         com1(msg);
         com1("\n");
-        boot::stall(10_000_000);
+        boot::stall(core::time::Duration::from_micros(10_000_000));
         Status::LOAD_ERROR
     }
 
@@ -1132,6 +1446,81 @@ mod uefi_app {
         };
         let _ = writeln!(note, "test boot: {} NOT used ({}), stable file booted", try_path, why);
         None
+    }
+
+    // the boot volume for anathema_xboot::update. raw protocol calls, because FileSystem has no real rename.
+    struct Volume(Directory);
+
+    impl Volume {
+        fn open(&mut self, path: &str, mode: FileMode) -> uefi::Result<FileHandle> {
+            let name = uefi::CString16::try_from(path.replace('/', "\\").as_str()).map_err(|_| Status::INVALID_PARAMETER)?;
+            self.0.open(&name, mode, FileAttribute::empty())
+        }
+    }
+
+    impl anathema_xboot::update::Esp for Volume {
+        fn read(&mut self, path: &str) -> Option<Vec<u8>> {
+            let mut file = self.open(path, FileMode::Read).ok()?.into_regular_file()?;
+            let size = file.get_boxed_info::<FileInfo>().ok()?.file_size() as usize;
+            let mut data = Vec::new();
+            data.try_reserve_exact(size).ok()?;
+            data.resize(size, 0);
+            let mut done = 0;
+            while done < size {
+                match file.read(&mut data[done..]) {
+                    Ok(0) | Err(_) => return None,
+                    Ok(n) => done += n,
+                }
+            }
+            Some(data)
+        }
+        fn exists(&mut self, path: &str) -> Option<bool> {
+            match self.open(path, FileMode::Read) {
+                Ok(_) => Some(true),
+                Err(e) if e.status() == Status::NOT_FOUND => Some(false),
+                Err(_) => None,
+            }
+        }
+        fn write(&mut self, path: &str, data: &[u8]) -> bool {
+            // there is no truncate: delete, then create
+            if self.exists(path) != Some(false) && !self.remove(path) {
+                return false;
+            }
+            let Some(mut file) = self.open(path, FileMode::CreateReadWrite).ok().and_then(FileHandle::into_regular_file) else {
+                return false;
+            };
+            file.write(data).is_ok() && file.flush().is_ok()
+        }
+        fn remove(&mut self, path: &str) -> bool {
+            self.open(path, FileMode::ReadWrite).is_ok_and(|f| f.delete().is_ok())
+        }
+        fn rename(&mut self, from: &str, to: &str) -> bool {
+            let Ok(mut file) = self.open(from, FileMode::ReadWrite) else { return false };
+            let Ok(old) = file.get_boxed_info::<FileInfo>() else { return false };
+            let Ok(name) = uefi::CString16::try_from(to.rsplit('/').next().unwrap_or(to)) else { return false };
+            let mut storage = alloc::vec![0u64; 128];
+            let bytes = unsafe { core::slice::from_raw_parts_mut(storage.as_mut_ptr().cast::<u8>(), storage.len() * 8) };
+            let Ok(info) = FileInfo::new(
+                bytes,
+                old.file_size(),
+                old.physical_size(),
+                *old.create_time(),
+                *old.last_access_time(),
+                *old.modification_time(),
+                old.attribute(),
+                &name,
+            ) else {
+                return false;
+            };
+            file.set_info(info).is_ok() && file.flush().is_ok()
+        }
+    }
+
+    // a system update that never reached macos is undone here, before anything is read from the boot volume.
+    fn check_update(note: &mut String) -> anathema_xboot::update::Outcome {
+        let volume = boot::get_image_file_system(boot::image_handle()).and_then(|mut fs| fs.open_volume().map(|v| (fs, v)));
+        let Ok((_protocol, root)) = volume else { return anathema_xboot::update::Outcome::Nothing };
+        anathema_xboot::update::check(&mut Volume(root), note)
     }
 
     pub(super) fn run() -> Status {
@@ -1157,6 +1546,8 @@ mod uefi_app {
         let prev_log = prev.as_ref().map(|p| p.raw_log()).unwrap_or_default();
         println!("previous kernel log: {} bytes", prev_log.len());
 
+        let mut update_note = String::new();
+        let update = check_update(&mut update_note);
         let fs_proto = match boot::get_image_file_system(boot::image_handle()) {
             Ok(p) => p,
             Err(_) => return fail("cannot open the boot file system"),
@@ -1190,6 +1581,21 @@ mod uefi_app {
             cstr16!("\\anathema\\kernel-prev.log"),
             if prev_log.is_empty() { note } else { &prev_log[..] },
         );
+        // after kernel-prev.log, so a roll back keeps the failed boot's last log
+        if !update_note.is_empty() {
+            print!("{}", update_note);
+            com1(&update_note);
+            let mut log = fs.read(cstr16!("\\anathema\\update.log")).unwrap_or_default();
+            if log.len() > 16 * 1024 {
+                log.clear();
+            }
+            log.extend_from_slice(update_note.as_bytes());
+            let _ = fs.write(cstr16!("\\anathema\\update.log"), &log);
+        }
+        if update == anathema_xboot::update::Outcome::RolledBack {
+            boot::stall(core::time::Duration::from_micros(2_000_000));
+            uefi::runtime::reset(uefi::runtime::ResetType::COLD, Status::SUCCESS, None);
+        }
         // switch the machine off: macos cannot (its shutdown ends in the _halt_all_cpus reset hook, no acpi s5).
         // a) \anathema\xpoweroff: deleted first, so a failed delete never turns into a power-off on every start;
         // b) the last run was a shutdown: halt_all_cpus(reboot = 0) set HDR_HALT (only its reset hook does), no panic.
@@ -1221,7 +1627,7 @@ mod uefi_app {
             let _ = fs.write(cstr16!("\\anathema\\boot.log"), &blog);
             println!("{}", line.trim_end());
             com1(&line);
-            boot::stall(2_000_000);
+            boot::stall(core::time::Duration::from_micros(2_000_000));
             uefi::runtime::reset(uefi::runtime::ResetType::SHUTDOWN, Status::SUCCESS, None);
         }
         let poweroff_note = if fs.try_exists(off).unwrap_or(false) {
@@ -1231,6 +1637,25 @@ mod uefi_app {
         };
         if !poweroff_note.is_empty() {
             println!("{}", poweroff_note.trim_end());
+        }
+        // before the kernel is read, so the dump is there even when this pc cannot boot any further
+        if fs.try_exists(cstr16!("\\anathema\\xhwdump")).unwrap_or(false) {
+            let line = hw_dump(&mut fs);
+            println!("{}", line);
+            com1(&line);
+            com1("\n");
+            checkpoint!("{}", line);
+        }
+        if let Ok(d) = fs.read(cstr16!("\\anathema\\xcpu.txt")) {
+            let needed = String::from_utf8_lossy(&d);
+            let ecx = core::arch::x86_64::__cpuid(1).ecx;
+            let missing = anathema_xboot::missing_cpu_features(&needed, ecx);
+            if !missing.is_empty() {
+                println!("this system was built for a processor with: {}", needed.trim());
+                println!("this processor lacks: {}", missing.join(" "));
+                println!("build it again with the Anathema installer on this PC.");
+                return fail("this system needs processor features this PC does not have");
+            }
         }
         checkpoint!("reading kernel");
         let kernel_file: Vec<u8> = match fs.read(cstr16!("\\anathema\\xkernel")) {
@@ -1266,6 +1691,17 @@ mod uefi_app {
         if hypervisor {
             println!("hypervisor: kernel lock and tlb shootdown timeouts at the kernel's own vm value (slto_us)");
         }
+        // Anthem's -fw_cfg opt/anthem/scanout=1: its display can show direct-scanout blobs, tell the framebuffer kext.
+        // The cpuid vendor leaves are only meaningful with the hypervisor bit, so they are read only then.
+        let fwcfg_probe = if hypervisor
+            && fwcfg::qemu_signs(true, &hv_vendors(), acpi_find(b"FACP").and_then(|t| t.get(10..16)))
+        {
+            fwcfg::probe_file(&mut FwCfgPorts, fwcfg::SCANOUT_FILE, fwcfg::SCANOUT_MAX)
+        } else {
+            fwcfg::Probe::NotQemu
+        };
+        let (args, fwcfg_note) = fwcfg::with_scanout_arg(&args, &fwcfg_probe);
+        println!("{}", fwcfg_note);
         let want_csr_internal = args.split_whitespace().any(|a| a == "anxcsrint=1");
         // \anathema\xwatchdog: panic this many seconds after the kernel starts, for runs that stall without one
         // \anathema\xwatchdog-try: the same, but only on a test boot, so an unattended test that hangs still ends in a
@@ -1307,7 +1743,7 @@ mod uefi_app {
         // tsc speed in units of the 100 MHz bus, measured against the firmware timer: the kernel's tsc_init
         // reads it from MSR_PLATFORM_INFO, which qemu leaves at zero and amd cpus don't have
         let t_tsc0 = unsafe { core::arch::x86_64::_rdtsc() };
-        boot::stall(100_000);
+        boot::stall(core::time::Duration::from_micros(100_000));
         let t_tsc1 = unsafe { core::arch::x86_64::_rdtsc() };
         let tsc_ratio: u32 = if want_tsc_patch || want_amd_patch || true {
             let r = tsc_ratio_from_delta(t_tsc1 - t_tsc0);
@@ -1585,27 +2021,19 @@ mod uefi_app {
         checkpoint!("checking USB controllers; report checkpoints prepared: {}", cp_sites.len());
         let mut usb_maps: Vec<(u32, Vec<usbmap::MapPort>)> = Vec::new();
         let fw_aml = acpi_aml_tables();
-        // on real hardware keep a copy of the firmware's AML for later analysis
-        if core::arch::x86_64::__cpuid(1).ecx >> 31 & 1 == 0 && fs.read(cstr16!("\\anathema\\acpi\\DSDT.aml")).is_err() {
-            let mut note = |s: &str| {
-                println!("acpi dump: {}", s);
-                usb_log.push(alloc::format!("acpi dump: {}", s));
-            };
-            match fs.create_dir_all(cstr16!("\\anathema\\acpi")) {
-                Ok(()) => {
-                    for (name, t) in &fw_aml {
-                        let path = alloc::format!("\\anathema\\acpi\\{}.aml", name);
-                        let res = uefi::CString16::try_from(path.as_str())
-                            .map_err(|_| String::from("bad name"))
-                            .and_then(|c| fs.write(uefi::fs::PathBuf::from(c), t).map_err(|e| alloc::format!("{}", e)));
-                        match res {
-                            Ok(()) => note(&alloc::format!("{} ({} bytes)", path, t.len())),
-                            Err(e) => note(&alloc::format!("{}: {}", path, e)),
-                        }
-                    }
-                }
-                Err(e) => note(&alloc::format!("cannot create \\anathema\\acpi: {}", e)),
+        // on real hardware keep a copy of the firmware's AML for later analysis. never in \anathema\acpi: what is there
+        // is added to the firmware's tables, and the stick may start another PC next
+        if core::arch::x86_64::__cpuid(1).ecx >> 31 & 1 == 0 {
+            for l in save_firmware_tables(&mut EspDir { fs: &mut fs, dir: "\\anathema\\firmware-acpi" }, &fw_aml) {
+                println!("acpi dump: {}", l);
+                usb_log.push(alloc::format!("acpi dump: {}", l));
             }
+        }
+        // the firmware's own variables, only if asked for: what is in them and what is left out, see fwvars.rs
+        if fs.read(cstr16!("\\anathema\\xfwvars")).is_ok() {
+            let l = save_firmware_variables(&mut EspDir { fs: &mut fs, dir: "\\anathema\\firmware-acpi" }, &fw_aml);
+            println!("{}", l);
+            usb_log.push(l);
         }
         if fs.read(cstr16!("\\anathema\\no-usb-map")).is_ok() {
             println!("usb map: skipped, \\anathema\\no-usb-map exists");
@@ -1637,13 +2065,31 @@ mod uefi_app {
                 let ranges: Vec<String> =
                     protos.iter().map(|r| alloc::format!("usb{} {}+{}", r.major, r.first, r.count)).collect();
                 say(&alloc::format!("MaxPorts {}, protocols [{}]", max_ports, ranges.join(", ")));
+                // PORTSC of port n is at the operational registers + 0x400 + 0x10 * (n - 1); bit 0: something is connected
+                let op = (rd(0) & 0xff) as u64;
+                let in_use: Vec<u8> =
+                    (1..=max_ports.min(255)).filter(|&n| rd(op + 0x400 + 0x10 * (n as u64 - 1)) & 1 != 0).map(|n| n as u8).collect();
+                say(&alloc::format!("ports in use: {}", if in_use.is_empty() { String::from("none") } else { usbmap::fmt_ports(&in_use) }));
+                let (vendor, device) = (u16::from_le_bytes([cfg[0], cfg[1]]), u16::from_le_bytes([cfg[2], cfg[3]]));
+                // the handoff routes these ports to xhci only later: what is on a port the firmware still gives to ehci
+                // is not seen as in use here
+                if xhci::is_intel_pch_xhci(vendor, device) {
+                    let r = |o: usize| u32::from_le_bytes(cfg[o..o + 4].try_into().unwrap());
+                    say(&alloc::format!(
+                        "{:04x}:{:04x} routing now: XUSB2PR {:#x} of {:#x}, USB3_PSSEN {:#x} of {:#x}",
+                        vendor, device, r(0xd0), r(0xd4), r(0xd8), r(0xdc)
+                    ));
+                }
                 let acpi = if b == first { usbmap::acpi_ports(&tables, (d as u32) << 16 | f as u32) } else { Vec::new() };
                 say(&alloc::format!("{} ACPI port node(s)", acpi.len()));
-                let keep = keep_text.as_deref().and_then(|t| usbmap::parse_keep_list(t, b, d, f));
+                let keep = keep_text.as_deref().and_then(|t| usbmap::parse_keep_list(t, b, d, f, vendor, device));
                 if let Some(k) = keep.as_ref() {
-                    say(&alloc::format!("override from usbmap.txt: {}", usbmap::fmt_ports(k)));
+                    let nums: Vec<u8> = k.iter().map(|p| p.port).collect();
+                    let typed: Vec<String> =
+                        k.iter().filter_map(|p| p.connector.map(|c| alloc::format!("{}={}", p.port, c))).collect();
+                    say(&alloc::format!("override from usbmap.txt: {} {}", usbmap::fmt_ports(&nums), typed.join(",")));
                 }
-                match usbmap::select_ports(&protos, &acpi, keep.as_deref(), &mut say) {
+                match usbmap::select_ports(&protos, &acpi, keep.as_deref(), &in_use, &mut say) {
                     Some(ports) => usb_maps.push(((b as u32) << 16 | (d as u32) << 8 | f as u32, ports)),
                     None => say("no change"),
                 }
@@ -1685,20 +2131,27 @@ mod uefi_app {
         };
         println!("{}", igpu_note);
         let dt = device_tree(boot_uuid_arg(&args), fsb_hz, display_dp.as_deref(), &display_extra, &usb_extra);
-        // no _S3 (Modern Standby laptops have S0ix only) or \anathema\xnosleep: macOS must not try an S3 the firmware
-        // cannot do, so the tree gets /defaults/sleep-disabled. After the loader's own ACPI tables are in.
+        // \anathema\xnosleep: the tree gets /defaults/sleep-disabled and the kernel refuses to sleep. Without an _S3
+        // (Modern Standby laptops have S0ix only) that is not needed: AnathemaACPIPlatform tells macOS so, which then
+        // goes no further than its dark state, display off and everything else on. After the loader's own ACPI tables are in.
         let force_nosleep = fs.read(cstr16!("\\anathema\\xnosleep")).is_ok();
         let s3 = aml_tables().map(|t| anathema_xboot::acpi::aml_names_s3(&t));
         let sleep_note = alloc::format!("sleep: {}\n", match (force_nosleep, s3) {
             (true, _) => "\\anathema\\xnosleep: /defaults/sleep-disabled = 1",
-            (false, Some(false)) => "no _S3 in the DSDT/SSDTs: /defaults/sleep-disabled = 1",
+            (false, Some(false)) => "no _S3 in the DSDT/SSDTs, macOS only turns the display off",
             (false, Some(true)) => "firmware has _S3, sleep left to macOS",
             (false, None) => "no DSDT found, sleep left to macOS",
         });
         println!("{}", sleep_note.trim_end());
         let mut dt = dt;
-        if force_nosleep || s3 == Some(false) {
+        if force_nosleep {
             anathema_xboot::dt::add_sleep_disabled(&mut dt);
+        }
+        // filled in once the load area is known, which depends on the size of this tree (see s3.rs)
+        let want_s3 = !force_nosleep && s3 != Some(false);
+        let s3_node_at = dt.len();
+        if want_s3 {
+            anathema_xboot::dt::add_child(&mut dt, anathema_xboot::s3::s3_node(0, &[]));
         }
         let boot_args_pa = base;
         let dt_pa = base + 0x1000;
@@ -1754,6 +2207,50 @@ mod uefi_app {
             if k_lo < ksize_end && k_hi > kaddr {
                 return fail("the kext buffer overlaps the load area");
             }
+        }
+
+        // what the firmware owns under the load area, kept for S3 (s3.rs): found here, copied after ExitBootServices
+        // below. Nothing in this may stop the boot: whatever is wrong, the kernel is told not to sleep instead.
+        let mut s3_regions: Vec<anathema_xboot::s3::Region> = Vec::new();
+        let mut s3_note = String::from("s3: not offered\n");
+        if want_s3 {
+            use anathema_xboot::s3;
+            let cr3: u64;
+            unsafe { asm!("mov {}, cr3", out(reg) cr3, options(nomem, nostack)) };
+            let found = boot::memory_map(MemoryType::LOADER_DATA).ok().map(|mm| {
+                s3::firmware_ranges(mm.entries().map(|e| (e.ty.0, e.phys_start, e.page_count)), kaddr, ksize_end)
+            });
+            let block = s3::usable(found, |pa| unsafe { fw_page_writable(cr3, pa).is_some() }).and_then(|ranges| {
+                let pages = s3::block_pages(&ranges) as usize;
+                match boot::allocate_pages(AllocateType::MaxAddress(0xffff_ffff), MemoryType::RESERVED, pages) {
+                    Ok(p) if p.as_ptr() as u64 >= ksize_end => Ok((p.as_ptr(), pages, ranges)),
+                    _ => Err("no free memory for the copies"),
+                }
+            });
+            match block {
+                Ok((p, pages, ranges)) => {
+                    let block = p as u64;
+                    unsafe {
+                        core::ptr::write_bytes(p, 0, pages * 4096);
+                        write_identity_tables_and_gdt(core::slice::from_raw_parts_mut(p, 7 * 4096), block);
+                    }
+                    s3_regions = s3::layout(block, &ranges);
+                    dt.truncate(s3_node_at);
+                    dt.extend(s3::s3_node(block, &s3_regions));
+                    s3_note = alloc::format!("s3: block {:#x}, {} pages; firmware memory under the kernel:", block, pages);
+                    for r in &s3_regions {
+                        let _ = write!(s3_note, " {:#x}+{:#x}", r.pa, r.len);
+                    }
+                    s3_note.push_str(if s3_regions.is_empty() { " none\n" } else { "\n" });
+                }
+                Err(why) => {
+                    // the property is smaller than the node that goes, so nothing behind the tree moves
+                    anathema_xboot::dt::drop_last_child(&mut dt, s3_node_at);
+                    anathema_xboot::dt::add_sleep_disabled(&mut dt);
+                    s3_note = alloc::format!("s3: {}: /defaults/sleep-disabled = 1\n", why);
+                }
+            }
+            print!("{}", s3_note);
         }
 
         // identity map of the first 4 GB with 2 MB pages, plus a small GDT, both below 4 GB
@@ -1987,6 +2484,7 @@ mod uefi_app {
             }
         }
         hw.push_str(&sleep_note);
+        hw.push_str(&s3_note);
         if let Ok(mm) = boot::memory_map(MemoryType::LOADER_DATA) {
             hw.push_str(&alloc::format!("memory map entries: {}\n", mm.entries().count()));
             for e in mm.entries() {
@@ -2024,7 +2522,7 @@ mod uefi_app {
                 hw.push_str(s);
                 hw.push('\n');
             };
-            unsafe { xhci::usb_handoff(ecam, first, last, &|us| boot::stall(us), &mut note) };
+            unsafe { xhci::usb_handoff(ecam, first, last, &|us| boot::stall(core::time::Duration::from_micros(us as u64)), &mut note) };
             let t1 = unsafe { core::arch::x86_64::_rdtsc() };
             let line = alloc::format!("done in about {} ms", (t1 - t0) / (tsc_ratio.max(1) as u64 * 100_000_000 / 1000));
             note(&line);
@@ -2051,6 +2549,8 @@ mod uefi_app {
             Err(_) => {}
         }
         hw.push_str(&acpi_note);
+        hw.push_str(&fwcfg_note);
+        hw.push('\n');
         hw.push_str(&nosmt_note);
         hw.push_str(&gop_note);
         if want_pat_wc {
@@ -2082,7 +2582,7 @@ mod uefi_app {
                 }
             }
         }
-        boot::stall(4_000_000);
+        boot::stall(core::time::Duration::from_micros(4_000_000));
         com1("anathema-xboot: exiting boot services\n");
 
         // nothing may allocate after exit_boot_services
@@ -2123,6 +2623,9 @@ mod uefi_app {
             paint_band(16, 0x0000_00ff); // blue: boot services left, cr0.wp off
         }
 
+        for r in s3_regions.iter() {
+            unsafe { core::ptr::copy_nonoverlapping(r.pa as *const u8, r.firmware as *mut u8, r.len as usize) };
+        }
         unsafe {
             for s in kern.segs.iter() {
                 let dst = s.pa as *mut u8;
@@ -2152,7 +2655,7 @@ mod uefi_app {
             // gIOPlatformUUIDAndSerialDone: on intel the platform uuid is only published once the nvram
             // driver registers, and the security-extension step waits forever for it. until nvram has
             // runtime services behind it, mark it done so the kernel moves on.
-            *((0x10_536e0u64) as *mut u8) = 1;
+            *(PLATFORM_UUID_DONE_PA as *mut u8) = 1;
             if cp_blob.len() >= 0x100 {
                 install_commpage(&cp_blob);
             }
@@ -2177,12 +2680,14 @@ mod uefi_app {
             let empty: &[Patch] = &[];
             // NECP_PATCHES is left out: its address is from the 27.2 kernel, and a 4-byte expect could match by
             // chance on 27.3. Re-add it with a 27.3 address once someone finds the 27.3 site.
-            let lists: [&[Patch]; 7] = [
+            // the amd list stays last: the loop below finds it with lists.last()
+            let lists: [&[Patch]; 8] = [
                 EARLY_VM_PATCHES,
                 AMFI_STANDIN_PATCHES,
                 if want_csr_internal { CSR_INTERNAL_PATCHES } else { empty },
                 KEXTD_BUSY_PATCHES,
                 WORK_INTERVAL_PATCHES,
+                vm_patches(hypervisor),
                 if have_kext { empty } else { NOKEXT_PATCHES },
                 if want_amd_patch { AMD_PATCHES } else { empty },
             ];

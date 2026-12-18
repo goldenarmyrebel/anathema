@@ -154,6 +154,17 @@ fn kmod_info_gets_each_kexts_own_size() {
         let lc = 32 + 2 * (72 + 80);
         assert_eq!(rd64(&out.xkc, at(load, lc as u64 + 24)), load + size, "{id} linkedit");
         assert_eq!(rd32(&out.xkc, at(load, 24)) & 0x8000_0000, 0x8000_0000, "{id} MH_DYLIB_IN_CACHE");
+        // LC_SYMTAB pointed into that linkedit: emptied, or XNU's panic backtrace reads past the image
+        let (mut off, mut seen) = (32u64, false);
+        for _ in 0..rd32(&out.xkc, at(load, 16)) {
+            let (c, s) = (rd32(&out.xkc, at(load, off)), rd32(&out.xkc, at(load, off + 4)));
+            if c == 2 {
+                seen = true;
+                assert_eq!((rd64(&out.xkc, at(load, off + 8)), rd64(&out.xkc, at(load, off + 16))), (0, 0), "{id} LC_SYMTAB");
+            }
+            off += s as u64;
+        }
+        assert!(seen, "{id}: test kext has no LC_SYMTAB");
     }
 }
 
@@ -199,6 +210,7 @@ fn prelink_keys_and_codeless_and_strip_edit_plist() {
     c.strip = vec![("com.test.a".into(), "Drop".into())];
     c.drop_personality = vec![("com.test.a".into(), "Gone".into())];
     c.set_true = vec![("com.test.a".into(), "OSBundleRequired".into())];
+    c.personality_string = vec![("com.test.a".into(), "Keep".into(), "HIDDefaultBehavior".into(), "".into())];
     let out = link(&c).unwrap();
     let all = infos(&out.xkc);
     assert_eq!(all.len(), 3, "roots plus the kernel resource");
@@ -207,7 +219,8 @@ fn prelink_keys_and_codeless_and_strip_edit_plist() {
     for key in ["IOKitPersonalities", "IOKitPersonalities_x86_64"] {
         assert!(a.get(key).expect(key).get("Gone").is_none(), "{key}");
     }
-    assert!(a.get("IOKitPersonalities").unwrap().get("Keep").is_some());
+    let keep = a.get("IOKitPersonalities").unwrap().get("Keep").expect("Keep");
+    assert_eq!(keep.get("HIDDefaultBehavior").and_then(Value::as_str), Some(""));
     assert_eq!(a.get("OSBundleRequired").and_then(Value::as_bool), Some(true));
     assert_eq!(a.get("_PrelinkBundlePath").and_then(Value::as_str), Some("/System/Library/Extensions/A.kext"));
     assert_eq!(a.get("_PrelinkExecutableRelativePath").and_then(Value::as_str), Some("Contents/MacOS/A"));
