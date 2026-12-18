@@ -35,6 +35,11 @@ Linux mt76 driver, not yet read against this repository's code; check each file'
   6.18.67 under ISC) with `test_mt7925_hw.cpp`, which runs it on a register model under ASan/UBSan and checks the write order,
   the 50 ms and 500 ms waits and the timeouts. Ring descriptors and the queue memory are not written yet. Not run on the card.
 
+- Step 4, the frame part: `src/mt7925/mt7925_mcu.h` builds command frames (unified and plain, the firmware-scatter exception, the
+  4-bit sequence) and reads answers (44-byte event header, status of the patch and unified commands), ported from Linux 6.18.67 (ISC),
+  with `test_mt7925_mcu.cpp` checking every offset. The command ring itself (queue 15 to the firmware, event ring) and the TLV
+  payloads of the commands are not written. Not run on the card.
+
 ## Steps, each with a way to check it
 1. **Native read-only probe** (needs one boot): map BAR0, read the chip ID and revision, the ROM/firmware state, the
    WFDMA registers; no writes. Extends `AnathemaRadeonProbe`'s approach. Output: a log. This tells us whether the address
