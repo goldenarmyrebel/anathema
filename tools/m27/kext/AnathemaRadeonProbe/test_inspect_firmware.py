@@ -49,6 +49,16 @@ class InspectTest(unittest.TestCase):
         blob = fixture()
         self.assertFalse(inspect(blob[:-1] + b"z")["crc_matches_payload"])
 
+    def test_crc_after_common_header(self):
+        # AMD's real images: the crc covers everything after the 32-byte header, with the array offset beyond it
+        body = b"x" * 16 + b"abcd"
+        blob = HEADER.pack(HEADER.size + len(body), HEADER.size + 16, 1, 0, 11, 5, 42, 4, HEADER.size + 16,
+                           zlib.crc32(body)) + body
+        info = inspect(blob)
+        self.assertTrue(info["crc_matches_after_header"])
+        self.assertFalse(info["crc_matches_payload"])
+        self.assertFalse(inspect(blob[:-1] + b"z")["crc_matches_after_header"])
+
 
 if __name__ == "__main__":
     unittest.main()

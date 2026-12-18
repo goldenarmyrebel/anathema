@@ -60,4 +60,4 @@ Existing host harness: `tools/m27/r273/virtio_gpu_qtest.py` (diskless). A full g
 Ten files from linux-firmware tag 20260916 (gitlab.com raw, 1.9 MB in all, kept outside the repo in WSL `~/zenbook-gpu/fw`) match the
 SHA-256 list of the third-party `fetch-amdgpu-fw.sh`. That shows they are the files that script pins, not that AMD published those
 hashes. `inspect_firmware.py` parses the six GC headers but reports `crc_matches_payload=False` for all of them: its CRC range is
-probably not the one AMD's header uses, so that line is not a corruption signal until the script is checked against amdgpu_ucode.h.
+not the one AMD's header uses. Checked: the header crc covers everything after the 32-byte common header. The script now reports `crc_matches_after_header`, true for pfp, me, mec, mes_2 and mes1; false for rlc (header v2.3), which has a different layout and is not yet explained.

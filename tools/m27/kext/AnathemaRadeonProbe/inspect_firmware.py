@@ -29,6 +29,9 @@ def inspect(blob, scheduler=False):
         "offset": offset,
         "bytes": count,
         "crc_matches_payload": actual_crc == crc,
+        # AMD's shipped images: the header crc covers everything after the 32-byte common header (checked on the six
+        # gc_11_5_0 files of linux-firmware 20260916), not just the ucode array
+        "crc_matches_after_header": zlib.crc32(memoryview(blob)[HEADER.size:]) == crc,
         "sha256": hashlib.sha256(blob).hexdigest(),
     }
 
