@@ -33,14 +33,24 @@ IOService *AnathemaMT7925Probe::probe(IOService *provider, SInt32 *) {
     if (!PE_parse_boot_argn("anmt7925probe", &mode, sizeof(mode)) || (mode != 1 && mode != 2)) return nullptr;
     auto *card = OSDynamicCast(IOPCIDevice, provider);
     if (!card) return nullptr;
+    // the config space is read first and the time it takes is logged: a probe that "prints nothing" and a probe that never
+    // returns look the same from outside, and the card sits behind a link that may be asleep
+    IOLog("AnathemaMT7925Probe: probe entered (mode %u), reading config space\n", mode);
+    uint64_t t0 = mach_absolute_time();
     uint8_t cfg[mt7925::kConfig];
     for (unsigned o = 0; o < sizeof(cfg); o += 4) {
         const uint32_t v = card->configRead32(o);
         cfg[o] = (uint8_t)v; cfg[o + 1] = (uint8_t)(v >> 8); cfg[o + 2] = (uint8_t)(v >> 16); cfg[o + 3] = (uint8_t)(v >> 24);
     }
+    {
+        uint64_t ns = 0;
+        absolutetime_to_nanoseconds(mach_absolute_time() - t0, &ns);
+        IOLog("AnathemaMT7925Probe: config read took %llu us, vendor/device dword %08x\n", (unsigned long long)(ns / 1000),
+              (unsigned)cfg[0] | (unsigned)cfg[1] << 8 | (unsigned)cfg[2] << 16 | (unsigned)cfg[3] << 24);
+    }
     mt7925::Inventory i;
     mt7925::decode(cfg, i);
-    if (!mt7925::expected(i)) return nullptr;
+    if (!mt7925::expected(i)) { IOLog("AnathemaMT7925Probe: not the card (vendor %04x device %04x), leaving\n", i.vendor, i.device); return nullptr; }
     IOLog("AnathemaMT7925Probe: %04x:%04x subsystem %04x:%04x rev %02x class %02x%02x%02x command %04x status %04x\n",
           i.vendor, i.device, i.subVendor, i.subDevice, i.revision, i.baseClass, i.subClass, i.progIf, i.command, i.status);
     IOLog("AnathemaMT7925Probe: BAR0 %08x: %s%s%s base %llx\n", i.bar0, i.bar0Memory ? "memory" : "i/o",
