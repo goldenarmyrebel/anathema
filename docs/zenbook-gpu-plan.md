@@ -49,3 +49,9 @@ Steps 1, 5, 6, 8 and 9 need a native boot; 3, 4 and parts of 7 can be done here 
 - The third-party driver was verified on a different laptop (4 GB UMA, different panel). This laptop has 512 MB UMA by default.
 - Display takeover is not planned: the firmware framebuffer stays until steps 1 to 8 pass.
 - Upstream reviewers on PR 252 asked for a config-space dump and a second look at the IOMMU mapping teardown; step 1 answers the first.
+
+## Testing without the laptop: QEMU virtio-gpu
+Steps 7 to 9 can be rehearsed in QEMU with virtio-gpu (Venus or VirGL on the host GPU, or lavapipe): this is how PR 323 was tested
+(39/39 on both). It checks the Metal layer, the shader translator and the desktop gate, **not** the Radeon driver, firmware or
+DMA path: those only run on the laptop. WSL here has `qemu-system-x86_64`, `/dev/kvm` and a `/dev/dri/renderD128` node.
+Existing host harness: `tools/m27/r273/virtio_gpu_qtest.py` (diskless). A full guest needs a stick built with PR 320/322/324.
