@@ -382,14 +382,14 @@ if [ "${M27_LAPTOP:-0}" = 1 ]; then
   LAPTOP_ROOTS="net.summyt.anathema.ps2 net.summyt.anathema.platform net.summyt.anathema.i2chid net.summyt.anathema.amdgpio"; LAPTOP_ARGS=" anacpi_events=1"
 fi
 # M27_ZENBOOK_PROBES=1 (needs M27_LAPTOP=1): read-only inventories of the Zenbook's two cards that have no macOS driver, for the
-# first native boot: AnathemaRadeonProbe (880M, boot-arg anradeonprobe=1: IDs only) and AnathemaMT7925Probe (Wi-Fi,
+# first native boot: AnathemaRadeonProbe (880M, boot-arg anradeonprobe=1: IDs only, =2: also the config dump and PCIe link) and AnathemaMT7925Probe (Wi-Fi,
 # anmt7925probe=2: config space, link, and 17 read-only dwords of BAR0; =1 leaves out the BAR0 reads). Neither claims its card.
 # The DMA check of the Radeon probe is a different build (RADEON_DMA_DIAGNOSTIC=1, boot-arg anradeondmacheck=1) and stays out.
 if [ "${M27_ZENBOOK_PROBES:-0}" = 1 ]; then
   [ "${M27_LAPTOP:-0}" = 1 ] || die "M27_ZENBOOK_PROBES=1 needs M27_LAPTOP=1 (the probes are built the way the laptop drivers are)"
   for k in AnathemaRadeonProbe AnathemaMT7925Probe; do log "$k ($KEXT_BUILD build)"; kext_build $k; done
   LAPTOP_ROOTS="$LAPTOP_ROOTS net.summyt.anathema.radeonprobe net.summyt.anathema.mt7925probe"
-  LAPTOP_ARGS="$LAPTOP_ARGS anradeonprobe=1 anmt7925probe=2"
+  LAPTOP_ARGS="$LAPTOP_ARGS anradeonprobe=2 anmt7925probe=2"
 fi
 # M27_MT7925_BRINGUP=1 (needs M27_LAPTOP=1; experimental, never run on a card): kext/AnathemaMT7925 goes into the collection but is
 # inert unless the boot-arg anmt7925bringup=1 (firmware/driver own, chip id, WFSYS reset) or =2 (also five DMA rings, engine on, then

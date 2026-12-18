@@ -1,6 +1,6 @@
 # AnathemaRadeonProbe: native 880M bring-up, not a complete accelerator
 
-Explicitly opt in with anradeonprobe=1 only when testing a collection built with this bundle.
+Explicitly opt in with anradeonprobe=1 (identity line) or 2 (also the 256-byte config dump, BARs, capability list and PCIe link, read-only) only when testing a collection built with this bundle.
 The kext logs a strictly matched ASUS UM5606WA device (1002:150e, 1043:1df3, c4, 038000)
 and then returns no match. No BAR mapping, bus mastering, MMIO, firmware loading, GPU queue,
 or display takeover occurs. Leave it out of release boot images pending native review.

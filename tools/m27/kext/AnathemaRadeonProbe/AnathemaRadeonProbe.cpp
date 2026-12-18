@@ -29,9 +29,9 @@ IOService *AnathemaRadeonProbe::probe(IOService *provider, SInt32 *) {
 #if defined(ANATHEMA_RADEON_DMA_DIAGNOSTIC)
     constexpr auto arg = "anradeondmacheck";
 #else
-    constexpr auto arg = "anradeonprobe";
+    constexpr auto arg = "anradeonprobe";   // 1: the identity line; 2: also the config dump and link (read-only)
 #endif
-    if (!PE_parse_boot_argn(arg, &flag, sizeof(flag)) || flag != 1) return nullptr;
+    if (!PE_parse_boot_argn(arg, &flag, sizeof(flag)) || (flag != 1 && flag != 2)) return nullptr;
     auto *gpu = OSDynamicCast(IOPCIDevice, provider);
     if (!gpu) return nullptr;
     const auto id=anathema_radeon::PciIdentity{
@@ -42,6 +42,32 @@ IOService *AnathemaRadeonProbe::probe(IOService *provider, SInt32 *) {
     if (!anathema_radeon::exact_zenbook(id)) return nullptr;
     IOLog("AnathemaRadeonProbe: %04x:%04x subsystem %04x:%04x rev %02x; firmware display unchanged, no GPU queue\n",
           id.vendor,id.device,id.subsystem_vendor,id.subsystem_device,id.revision);
+    if (flag == 2) {
+        // Read-only: the 256 bytes of PCI config space, the BARs as the firmware left them, the PCIe link. No write of any
+        // kind, no BAR mapping, no bus mastering. Answers upstream's request for the config dump behind the exact match.
+        uint32_t cfg[64];
+        for (unsigned i = 0; i < 64; ++i) cfg[i] = gpu->configRead32(i * 4);
+        for (unsigned i = 0; i < 64; i += 4)
+            IOLog("AnathemaRadeonProbe: cfg %02x: %08x %08x %08x %08x\n", i * 4, cfg[i], cfg[i+1], cfg[i+2], cfg[i+3]);
+        IOLog("AnathemaRadeonProbe: command %04x status %04x; BAR0 %08x %08x BAR2 %08x %08x BAR5 %08x\n",
+              cfg[1] & 0xffff, cfg[1] >> 16, cfg[4], cfg[5], cfg[6], cfg[7], cfg[9]);
+        unsigned p = cfg[13] & 0xfc, steps = 0;   // capability list, bounded
+        while (p >= 0x40 && p < 0xfc && steps++ < 48) {
+            const uint32_t h = cfg[p / 4];
+            IOLog("AnathemaRadeonProbe: capability %02x at %02x\n", (unsigned)(h & 0xff), p);
+            if ((h & 0xff) == 0x10) {
+                const uint32_t lcap = cfg[(p + 0x0c) / 4], lsta = cfg[(p + 0x10) / 4] >> 16;
+                IOLog("AnathemaRadeonProbe: PCIe link max speed code %u width x%u, trained speed code %u width x%u\n",
+                      lcap & 15, (lcap >> 4) & 63, lsta & 15, (lsta >> 4) & 63);
+            }
+            const unsigned next = (h >> 8) & 0xfc;
+            if (next == p) break;
+            p = next;
+        }
+        OSObject *iommu = gpu->copyProperty("iommu-parent");
+        IOLog("AnathemaRadeonProbe: iommu-parent %s\n", iommu ? "present" : "absent");
+        if (iommu) iommu->release();
+    }
 #if defined(ANATHEMA_RADEON_DMA_DIAGNOSTIC)
     return this; // Separate match category in the diagnostic bundle only.
 #else
