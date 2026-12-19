@@ -447,12 +447,17 @@ printf '1' >"$S/xpatch-amd"
 #                   to its own entry once, so a reset caused by the kernel starts this stick again instead of Windows, and
 #                   report.txt and the previous kernel log are not lost. The loader deletes the marker, so it works for one boot;
 #                   the next reset goes where the firmware's boot order says.
+#   M27_BOOTNEXT=keep  \anathema\xbootkeep instead: stays on the stick and arms BootNext on every start, so every session returns
+#                   to the loader (a shutdown's reset powers the machine off, report.txt is saved), except after a run that ended in
+#                   a panic or an unexplained reset: that start does not arm, so a kernel that resets every time ends up at the
+#                   firmware's boot order after one return.
 EXTRA_MARKERS=""
 if [ "${M27_REPORT:-0}" = 1 ]; then
   : >"$S/xreport"; EXTRA_MARKERS="$EXTRA_MARKERS xreport"
   case "${M27_WATCHDOG:-}" in "") ;; *[!0-9]*) die "M27_WATCHDOG must be a number of seconds";; *) printf '%s' "$M27_WATCHDOG" >"$S/xwatchdog"; EXTRA_MARKERS="$EXTRA_MARKERS xwatchdog";; esac
 elif [ -n "${M27_WATCHDOG:-}" ]; then die "M27_WATCHDOG needs M27_REPORT=1"; fi
 if [ "${M27_BOOTNEXT:-0}" = 1 ]; then printf '1' >"$S/xbootnext"; EXTRA_MARKERS="$EXTRA_MARKERS xbootnext"; fi
+if [ "${M27_BOOTNEXT:-0}" = keep ]; then printf '1' >"$S/xbootkeep"; EXTRA_MARKERS="$EXTRA_MARKERS xbootkeep"; fi
 
 # ---- 9. the stick image: 200 MiB FAT32 superfloppy, written with mkfs.vfat + mtools (no mount, no root)
 log "stick.img"

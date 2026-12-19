@@ -196,25 +196,33 @@ mod uefi_app {
     // never starts, a fault) would otherwise fall through to the next boot entry, and the RAM that holds its log is gone
     // before this loader can save it. BootNext is set to BootCurrent, the entry this loader was started from, and the marker
     // is deleted, so a second reset goes to the firmware's own order and a reset loop is not possible.
-    fn arm_bootnext(fs: &mut FileSystem) -> String {
+    // \anathema\xbootkeep (persistent): the same on every start, except after a run that ended in a panic or an unexplained
+    // reset (that start does not arm, so a kernel that resets every time is returned to once and then goes to the firmware's order).
+    fn arm_bootnext(fs: &mut FileSystem, prev_arms: bool) -> String {
         use uefi::runtime::{self, VariableAttributes, VariableVendor};
         let marker = cstr16!("\\anathema\\xbootnext");
-        if fs.read(marker).is_err() {
+        let one_shot = fs.read(marker).is_ok();
+        let keep = fs.read(cstr16!("\\anathema\\xbootkeep")).is_ok();
+        if !one_shot && !keep {
             return String::new();
         }
-        let _ = fs.remove_file(marker);
+        if one_shot {
+            let _ = fs.remove_file(marker);
+        } else if !prev_arms {
+            return String::from("bootnext: xbootkeep not armed, the previous run ended in a panic or an unexplained reset\n");
+        }
         let mut buf = [0u8; 2];
         let cur = match runtime::get_variable(cstr16!("BootCurrent"), &VariableVendor::GLOBAL_VARIABLE, &mut buf) {
             Ok((v, _)) if v.len() == 2 => u16::from_le_bytes([v[0], v[1]]),
             _ => return String::from("bootnext: BootCurrent not readable, left alone\n"),
         };
         let attrs = VariableAttributes::NON_VOLATILE | VariableAttributes::BOOTSERVICE_ACCESS | VariableAttributes::RUNTIME_ACCESS;
+        let how = if one_shot { "for one reset, marker deleted" } else { "for one reset (xbootkeep)" };
         match runtime::set_variable(cstr16!("BootNext"), &VariableVendor::GLOBAL_VARIABLE, attrs, &cur.to_le_bytes()) {
-            Ok(()) => alloc::format!("bootnext: set to Boot{:04X} for one reset, marker deleted\n", cur),
+            Ok(()) => alloc::format!("bootnext: set to Boot{:04X} {}\n", cur, how),
             Err(e) => alloc::format!("bootnext: could not set BootNext ({}), left alone\n", e.status()),
         }
     }
-
     fn madt_without_smt_threads() -> String {
         use anathema_xboot::acpi::{madt_without_smt, smt_id_bits, update_rsdp_xsdt, xsdt_repoint};
         use core::arch::x86_64::{__cpuid, __cpuid_count};
@@ -2294,7 +2302,7 @@ mod uefi_app {
 
         let base = align_up(kern.end_pa, 4096);
         let nosmt_note = if fs.read(cstr16!("\\anathema\\xnosmt")).is_ok() { madt_without_smt_threads() } else { String::new() };
-        let bootnext_note = arm_bootnext(&mut fs);
+        let bootnext_note = arm_bootnext(&mut fs, anathema_xboot::report::keep_arms(prev.as_ref().map(|p| (p.hdr.as_slice(), p.panic.as_slice()))));
         if !bootnext_note.is_empty() {
             println!("{}", bootnext_note.trim_end());
         }
