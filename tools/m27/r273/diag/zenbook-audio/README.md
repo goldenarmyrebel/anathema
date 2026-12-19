@@ -1,6 +1,6 @@
 # Zenbook S 16 UM5606WA / ALC294 audio acceptance
 
-**Gate:** wait for a native Anathema boot from the Seagate that reaches a usable desktop. QEMU or Windows sound is not Zenbook macOS audio validation. This kit does not modify boot media or drivers.
+**Gate:** wait for a native Anathema boot from external media (any stick or disk) that reaches a usable desktop. QEMU or Windows sound is not Zenbook macOS audio validation. This kit does not modify boot media or drivers.
 
 Generate the synthetic WAVs into a new directory on a trusted host: `python3 make_playback.py playback`. The repository contains the generator, not the generated WAVs. Copy only the playback files to the test guest if needed.
 
