@@ -166,7 +166,7 @@ class AnathemaTouchDevice : public IOHIDDevice {
 public:
     ZenTouch touch;
     uint32_t location = 0;
-    unsigned sent = 0;
+    unsigned sent = 0, fed = 0;
 
     IOReturn newReportDescriptor(IOMemoryDescriptor **descriptor) const override {
         IOBufferMemoryDescriptor *d = IOBufferMemoryDescriptor::withBytes(ZenTouch::kDescriptor,
@@ -188,6 +188,12 @@ public:
     void feed(const uint8_t *p, size_t n) {
         ZenTouch::Reports r;
         touch.convert(p, n, r);
+        // the first 24 reports from the screen and then every 256th: what came and what was made of it
+        ++fed;
+        if (n == ZenTouch::kLength && (fed <= 24 || fed % 256 == 0))
+            IOLog("AnathemaI2CHID: touchscreen: report %u: %u contacts, first flags %02x at %u,%u -> %u pointer report%s, "
+                  "button %u at %d,%d\n", fed, (unsigned)p[60], (unsigned)p[1], (unsigned)(p[4] | p[5] << 8), (unsigned)(p[8] | p[9] << 8),
+                  r.count, r.count == 1 ? "" : "s", (unsigned)touch.left, touch.px, touch.py);
         for (unsigned i = 0; i < r.count; ++i) {
             IOBufferMemoryDescriptor *d = IOBufferMemoryDescriptor::withBytes(r.bytes[i], ZenTouch::kReport,
                                                                               kIODirectionOut);
@@ -547,6 +553,9 @@ class AnathemaI2CHID : public IOService {
             AnathemaTouchDevice *t = OSTypeAlloc(AnathemaTouchDevice);
             if (t) t->location = 0x49340000u | address;
             if (t && t->init() && t->attach(this)) {
+                // 27's IOHIDEventDriver matches this property (see h below); without it the first boots had an IOHIDInterface
+                // for this device and no event driver: reports were accepted and nothing moved
+                t->setProperty("HIDDefaultBehavior", "");
                 if (t->start(this)) {
                     t->registerService();
                     h->screen = t;
