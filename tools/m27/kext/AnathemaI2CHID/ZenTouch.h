@@ -15,6 +15,8 @@ struct ZenTouch {
     enum : int { kLength = 61, kFingers = 5, kStride = 11, kMaxX = 3984, kMaxY = 2256, kAbs = 32767 };
     enum : int { kPerTick = 60 };               // 5 mm of two-finger travel (11.6 units a mm) for a wheel tick
     enum : uint32_t { kLongestGap = 1000 };      // 100 ms in 100 us ticks
+    enum : int { kSlop = 29 };                   // 2.5 mm: a finger that stays this close to where it landed is a tap, not a drag
+    enum : unsigned { kSilentMs = 200 };         // no report for this long: the finger is gone (expire)
 
     static constexpr uint8_t kDescriptor[] = {
         0x05, 0x01, 0x09, 0x02, 0xa1, 0x01,                     // Generic Desktop, Mouse, Application
@@ -36,6 +38,8 @@ struct ZenTouch {
     int ax = 0, ay = 0;                 // the finger-pair's centre, in pad units, when scrolling
     int rx = 0, ry = 0;
     uint16_t lastScan = 0;
+    int downX = 0, downY = 0;           // where the one finger landed, in pad units
+    bool dragging = false;
 
     static int absX(int x) { return x * kAbs / kMaxX; }
     static int absY(int y) { return y * kAbs / kMaxY; }
@@ -51,6 +55,25 @@ struct ZenTouch {
         b[2] = (uint8_t)px; b[3] = (uint8_t)(px >> 8); b[4] = (uint8_t)py; b[5] = (uint8_t)(py >> 8);
         b[6] = (uint8_t)wheel; b[7] = (uint8_t)pan;
         left = button;
+    }
+
+    // The screen reports for as long as a finger touches, so silence means it has left, even when the report that said so was
+    // lost (a failed read). Without this the left button stayed down for ever, and a button held by one device blocks the
+    // clicks of every other. Linux's hid-multitouch does the same after 100 ms; our reads can come 60 ms apart.
+    bool expire(Reports &out) {
+        out.count = 0;
+        if (!mask && !left) return false;
+        mask = 0; scrolling = false; rx = ry = 0;
+        if (left) put(out, false, 0, 0);
+        return true;
+    }
+
+    // one finger: the pointer stays where the finger landed until it has clearly moved, else the wobble of a tap drags
+    void follow(int x, int y, bool landed) {
+        if (landed) { downX = x; downY = y; dragging = false; }
+        const int dx = x - downX, dy = y - downY;
+        if (dx > kSlop || dx < -kSlop || dy > kSlop || dy < -kSlop) dragging = true;
+        if (landed || dragging) { px = absX(x); py = absY(y); }
     }
 
     void convert(const uint8_t *p, size_t n, Reports &out) {
@@ -101,7 +124,7 @@ struct ZenTouch {
         } else if (!scrolling) {                         // one finger, and no scroll since the last time none touched
             unsigned id = 0;
             while (!(cur & (1u << id))) ++id;
-            px = absX(x[id]); py = absY(y[id]);
+            follow(x[id], y[id], cur != mask);
             if (!mask) {                                 // arrives: the pointer goes there, then the button goes down
                 put(out, false, 0, 0);
                 put(out, true, 0, 0);
