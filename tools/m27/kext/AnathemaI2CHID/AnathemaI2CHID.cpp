@@ -193,6 +193,7 @@ public:
     uint32_t location = 0;
     unsigned sent = 0, fed = 0;
     uint64_t lastFed = 0;
+    unsigned shown = 0;             // reports logged since the start or the last reset
     ButtonLog button;
 
     IOReturn newReportDescriptor(IOMemoryDescriptor **descriptor) const override {
@@ -215,19 +216,21 @@ public:
     void feed(const uint8_t *p, size_t n) {
         ZenTouch::Reports r;
         touch.convert(p, n, r);
-        // the first 24 reports from the screen and then every 256th: what came and what was made of it
+        // the first 24 reports since the start or a reset, and then every 256th: what came and what was made of it
         ++fed;
-        if (n == ZenTouch::kLength && (fed <= 24 || fed % 256 == 0))
+        if (n == ZenTouch::kLength && (shown++ < 24 || fed % 256 == 0))
             IOLog("AnathemaI2CHID: touchscreen: report %u: %u contacts, first flags %02x at %u,%u -> %u pointer report%s, "
-                  "button %u at %d,%d\n", fed, (unsigned)p[60], (unsigned)p[1], (unsigned)(p[4] | p[5] << 8), (unsigned)(p[8] | p[9] << 8),
-                  r.count, r.count == 1 ? "" : "s", (unsigned)touch.left, touch.px, touch.py);
+                  "button %u at %d,%d, scan %u\n", fed, (unsigned)p[60], (unsigned)p[1], (unsigned)(p[4] | p[5] << 8), (unsigned)(p[8] | p[9] << 8),
+                  r.count, r.count == 1 ? "" : "s", (unsigned)touch.left, touch.px, touch.py, (unsigned)(p[56] | p[57] << 8));
         lastFed = nowMs();
         emit(r, n == ZenTouch::kLength && p[60] <= ZenTouch::kFingers ? "lifted" : "a report that made no sense");
     }
     // the finger's last report is too old: it left and the report that said so never came
-    void tick() {
+    bool tick() {
         ZenTouch::Reports r;
-        if ((touch.mask || touch.left) && nowMs() - lastFed > ZenTouch::kSilentMs && touch.expire(r)) emit(r, "NO LIFT REPORT CAME");
+        if (!(touch.mask || touch.left) || nowMs() - lastFed <= ZenTouch::kSilentMs || !touch.expire(r)) return false;
+        emit(r, "NO LIFT REPORT CAME");
+        return true;
     }
     void emit(const ZenTouch::Reports &r, const char *why) {
         for (unsigned i = 0; i < r.count; ++i) {
@@ -245,6 +248,7 @@ public:
         ZenTouch::Reports r;
         if (touch.expire(r)) emit(r, "reset");
         touch = ZenTouch{};
+        shown = 0;
     }
 };
 OSDefineMetaClassAndStructors(AnathemaTouchDevice, IOHIDDevice)
@@ -262,7 +266,13 @@ public:
     uint64_t traceID = 0;
     bool screenSeen = false;
     unsigned screenOther = 0;
-    // the touchscreen under polling: what the reads return, logged every 1024 polls (about 8 s) while nothing has arrived
+    // the touchscreen under polling: what the reads return, logged after 1024 quiet ticks (about 8 s) and each time the quiet has
+    // doubled, also after it has worked: a screen that stopped must not look like one nobody touches
+    ScreenGate gate;
+    volatile uint32_t *pin = nullptr;       // the GPIO controller's register of the screen's interrupt pin, only ever read
+    unsigned quiet = 0, quietLow = 0, recoveries = 0;
+    uint64_t recovered = 0;
+    bool pinLow() const { return pin && !(*pin & 1u << 16); }       // bit 16: the level of the pin
     unsigned polls = 0, pollFail = 0, pollZero = 0, pollLong = 0;
     uint8_t lastRaw[4] = {};
     void countScreenPoll(bool ok, size_t max) {
@@ -274,9 +284,22 @@ public:
             else if (len > max) ++pollLong;
             memcpy(lastRaw, buffer, sizeof(lastRaw));
         }
-        if (!screenSeen && polls % 1024 == 0 && polls <= 16 * 1024)
-            IOLog("AnathemaI2CHID: touchscreen: %u polls: %u failed, %u said length 0, %u longer than %u, last bytes %02x %02x %02x %02x\n",
-                  polls, pollFail, pollZero, pollLong, (unsigned)max, lastRaw[0], lastRaw[1], lastRaw[2], lastRaw[3]);
+    }
+    void countQuiet(bool low) {
+        ++quiet;
+        quietLow += low;
+        if (quiet < 1024 || (quiet & (quiet - 1))) return;
+        IOLog("AnathemaI2CHID: touchscreen: nothing for %u ticks (pin low in %u, pin register %08x); since the start %u reads: %u failed, "
+              "%u said length 0, %u said too long, last bytes %02x %02x %02x %02x, %u reports\n", quiet, quietLow, pin ? *pin : 0, polls, pollFail,
+              pollZero, pollLong, lastRaw[0], lastRaw[1], lastRaw[2], lastRaw[3], screen->fed);
+    }
+    // the screen went silent with a finger on it. It never spoke again on the laptop, so start it again; at most once a second
+    void recoverScreen() {
+        const uint64_t now = nowMs();
+        if (recovered && now - recovered < 1000) return;
+        recovered = now;
+        IOLog("AnathemaI2CHID: touchscreen: silent during a touch, pin %s: reset %u\n", !pin ? "unknown" : pinLow() ? "low" : "high", ++recoveries);
+        startUp();
     }
     HIDDispatchTrace dispatchTrace;
     InputStats stats;
@@ -341,7 +364,7 @@ public:
     }
     // every timer tick: end a press whose release was lost
     void expire() {
-        if (screen) screen->tick();
+        if (screen && screen->tick()) recoverScreen();
         uint8_t mouse[5];
         if (trackpad || !pad.pressed || nowMs() - padFed <= ZenPad::kSilentMs || !pad.expire(mouse)) return;
         padButton.note("pad", false, "NO RELEASE REPORT CAME");
@@ -353,6 +376,11 @@ public:
     // one input read; false when the device had nothing. inTick: how many reads this tick has made, with this one
     bool poll(unsigned inTick = 1) {
         size_t max = hid.max_input_length < kMaxInput ? hid.max_input_length : kMaxInput;
+        const bool low = screen && pinLow();
+        if (screen && !interrupt) {
+            if (inTick == 1) countQuiet(low);
+            if (!gate.read(low)) return false;
+        }
         const bool ok = transfer(controller, address, nullptr, 0, buffer, max);
         if (screen) countScreenPoll(ok, max);
         if (!ok) return false;
@@ -377,6 +405,11 @@ public:
         }
         if (screen && report[0] != 1 && screenOther++ < 4)
             IOLog("AnathemaI2CHID: touchscreen: report id %u of %u bytes is not the one ZenTouch reads (1)\n", (unsigned)report[0], (unsigned)n);
+        if (screen) {
+            quiet = quietLow = 0;
+            if (gate.report(low))
+                IOLog("AnathemaI2CHID: touchscreen: reports come with the pin high: reading without it from now on\n");
+        }
         if (screen && report[0] == 1) {
             screen->feed(report, n);
             return true;
@@ -632,10 +665,12 @@ class AnathemaI2CHID : public IOService {
             zenbook_poll_pad(force, node->getName(plane), child->getName(plane), address, reg)) {
             IOLog("AnathemaI2CHID: I2CC.ETPD polling override, GPIO bypassed\n");
             h->interrupt = nullptr;
-        } else if (zenTouch && touchArg == 2) {
+        } else if (zenTouch && touchArg >= 2) {
             // the first all-drivers boot bound the touchscreen on its GPIO interrupt and not one report came: read it like the pad
-            IOLog("AnathemaI2CHID: I2CA.TPL0 polling override (antouch=2), GPIO bypassed\n");
+            IOLog("AnathemaI2CHID: I2CA.TPL0 polling override (antouch=%u), GPIO interrupt bypassed\n", touchArg);
             h->interrupt = nullptr;
+            h->pin = pinRegister(child);
+            h->gate.gated = touchArg == 3 && h->pin;
         } else {
             if (nub && nub->getProperty(gIOInterruptSpecifiersKey))
                 h->interrupt = IOInterruptEventSource::interruptEventSource(this, raised, nub, 0);
@@ -713,6 +748,40 @@ class AnathemaI2CHID : public IOService {
             IOSleep(20);
         }
         return nullptr;
+    }
+
+    /* the register of a GpioInt's pin, to read its level; the controller's own driver sets it up. Mapped for good */
+    static volatile uint32_t *pinRegister(IORegistryEntry *child) {
+        uint16_t pin = 0, flags = 0;
+        char path[64];
+        OSObject *o = evaluate(child, "_CRS");
+        OSData *crs = OSDynamicCast(OSData, o);
+        const bool has = crs && crs_gpio_int((const uint8_t *)crs->getBytesNoCopy(), crs->getLength(), &pin, &flags, path, sizeof(path));
+        OSSafeReleaseNULL(o);
+        IORegistryEntry *node = has ? acpiLookup(child, path) : nullptr;
+        IOService *gpio = OSDynamicCast(IOService, node);
+        // only AMD's controller (a 32 bit register for each pin, 63 is none), and only a line that is low when it asks
+        IOMemoryMap *map = gpio && isAmdGpio(gpio) && pin != 63 && (flags & GPIO_INT_POLARITY) == GPIO_INT_ACTIVE_LOW ?
+            gpio->mapDeviceMemoryWithIndex(0, kIOMapInhibitCache) : nullptr;
+        OSSafeReleaseNULL(node);
+        if (map && map->getLength() < (pin + 1u) * 4) OSSafeReleaseNULL(map);
+        if (!map) {
+            IOLog("AnathemaI2CHID: touchscreen: its interrupt pin cannot be read, polling without it\n");
+            return nullptr;
+        }
+        volatile uint32_t *reg = (volatile uint32_t *)map->getVirtualAddress() + pin;
+        IOLog("AnathemaI2CHID: touchscreen: interrupt pin %u of %s, register %08x\n", pin, path, *reg);
+        return reg;
+    }
+    static bool isAmdGpio(IOService *gpio) {
+        static const char *const ids[] = {"AMDI0030", "AMD0030"};
+        for (const char *id : ids) {
+            OSString *s = OSString::withCString(id);
+            const bool match = s && gpio->compareName(s);
+            OSSafeReleaseNULL(s);
+            if (match) return true;
+        }
+        return false;
     }
 
     /* A GpioInt in the device's _CRS, made an ordinary interrupt source of the HID device: its pin and flags are the
