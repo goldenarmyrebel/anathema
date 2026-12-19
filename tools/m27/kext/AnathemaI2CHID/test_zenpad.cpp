@@ -99,4 +99,38 @@ int main() {
     q[1] = 0; at(2238, 990);
     assert(!s.tick(mouse) && !s.px);
     assert(s.scans > 0 && s.scanSum == 140 * s.scans && !s.scanLong && !s.scanSame);
+
+    // tap and the right button
+    ZenPad k;
+    k.tap = true;
+    uint8_t w[50] = {4, 3, 100, 0, 100, 0, 0x13, 200, 0, 100};
+    uint16_t time = 0;
+    auto frame = [&](int fingers, int dt, int press = 0) {
+        w[28] = (uint8_t)fingers; w[29] = (uint8_t)press;
+        time = (uint16_t)(time + dt); w[26] = time & 255; w[27] = time >> 8;
+        return k.convert(w, sizeof(w), mouse);
+    };
+    // one finger, 80 ms: a left click, let go on the next tick
+    assert(!frame(1, 100) && !frame(1, 800));
+    assert(frame(0, 80) && mouse[1] == 1 && !mouse[2]);
+    assert(k.tick(mouse) && !mouse[1] && !k.tick(mouse));
+    // two fingers, lifted one after the other: a right click
+    frame(1, 100); frame(2, 80); frame(1, 500);
+    assert(frame(0, 80) && mouse[1] == 2);
+    assert(k.tick(mouse) && !mouse[1]);
+    // too long, or moved: no click
+    frame(1, 100); frame(1, 1900); assert(!frame(0, 80));
+    frame(1, 100); w[2] = 200; frame(1, 500); assert(!frame(0, 80) && !k.tick(mouse));
+    w[2] = 100;
+    // pressed with two fingers: the right button, held and released as one; no extra click at the lift
+    frame(2, 100);
+    assert(frame(2, 100, 1) && mouse[1] == 2);
+    assert(frame(2, 100) && !mouse[1]);
+    assert(!frame(0, 80));
+    frame(1, 100);
+    assert(frame(1, 100, 1) && mouse[1] == 1);
+    // off unless asked for
+    k = ZenPad{};
+    time = 0;
+    frame(1, 100); frame(1, 200); assert(!frame(0, 80) && !k.tick(mouse));
 }

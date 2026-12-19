@@ -20,6 +20,14 @@ struct ZenPad {
     // spread > 1 a report's movement goes out in that many parts, the first at once and the rest from tick() (every 4 ms).
     int scale = 3;              // pad units (about 33 per mm) per count of one finger's movement
     unsigned spread = 1;
+    // The mouse's other actions. A press with two fingers down is the right button. tap: a short touch that does not move
+    // and is not pressed clicks when it lifts, with one finger left, with two right.
+    bool tap = false;
+    uint8_t button = 1;         // which button the press in progress is
+    bool releaseTap = false;    // a tap's button is down: the next report or tick lets it go
+    unsigned touchTime = 0, touchMoved = 0, touchFingers = 0;
+    bool touchPressed = false;
+    enum : unsigned { kTapTime = 1800, kTapMove = 60 };   // 180 ms in Scan Time's unit; about 2 mm in pad units
     int px = 0, py = 0;         // movement not yet sent
     unsigned left = 0;          // parts still to send
     // what the pad says about itself (Scan Time, 100 us): its own report interval, to set beside the one we see
@@ -28,7 +36,7 @@ struct ZenPad {
     enum : unsigned { kSilentMs = 500 };
     bool expire(uint8_t out[5]) {
         if (!pressed) return false;
-        pressed = false; ids = 0; rx = ry = 0; px = py = 0; left = 0;
+        pressed = false; ids = 0; rx = ry = 0; px = py = 0; left = 0; releaseTap = false; button = 1;
         out[0] = 1; out[1] = out[2] = out[3] = out[4] = 0;
         return true;
     }
@@ -50,8 +58,13 @@ struct ZenPad {
     }
     // a tick with no report from the pad: the next part of the last movement
     bool tick(uint8_t out[5]) {
+        if (releaseTap) {
+            releaseTap = false;
+            out[0] = 1; out[1] = out[2] = out[3] = out[4] = 0;
+            return true;
+        }
         if (!px && !py) return false;
-        out[0] = 1; out[1] = pressed; out[4] = 0;
+        out[0] = 1; out[1] = pressed ? button : 0; out[4] = 0;
         take(out);
         return true;
     }
@@ -74,7 +87,9 @@ struct ZenPad {
         bool click = good && (p[29] & 1);
         bool change = click != pressed;
         pressed = click;
-        out[0] = 1; out[1] = click; out[2] = out[3] = out[4] = 0;
+        if (click && change) button = active >= 2 ? 2 : 1;
+        if (releaseTap) { releaseTap = false; change = true; }
+        out[0] = 1; out[1] = click ? button : 0; out[2] = out[3] = out[4] = 0;
         // A lost lift can leave the same contact ID at a distant position.
         // HID Scan Time uses 100 us ticks and wraps at 16 bits. Re-anchor
         // after a gap over 100 ms, preserving ordinary timestamp rollover.
@@ -86,6 +101,16 @@ struct ZenPad {
             if (elapsed > 200) scanLong++;
             if (!elapsed) scanSame++;
         }
+        // a tap: a touch from the first finger to the last, short, still, not pressed
+        if (mask && !ids) { touchTime = touchMoved = touchFingers = 0; touchPressed = false; }
+        else if (ids) touchTime += elapsed;
+        if (mask && mask == ids) {
+            const unsigned far = (unsigned)((sx > x ? sx - x : x - sx) + (sy > y ? sy - y : y - sy));
+            touchMoved += far / (active ? active : 1);
+        }
+        if (active > touchFingers) touchFingers = active;
+        if (click) touchPressed = true;
+        const bool tapped = tap && good && !mask && ids && !touchPressed && touchTime <= kTapTime && touchMoved <= kTapMove;
         bool moved = false;
         if (!mask || mask != ids || elapsed > 1000) {
             rx = ry = 0;
@@ -103,6 +128,11 @@ struct ZenPad {
         else if (moved) left = spread;
         if (px || py) take(out);
         if (!mask) { px = py = 0; left = 0; }
+        if (tapped) {
+            out[1] = touchFingers >= 2 ? 2 : 1;
+            releaseTap = true;
+            return true;
+        }
         return change || out[2] || out[3] || out[4];
     }
 };

@@ -451,7 +451,7 @@ public:
             }
             padFed = nowMs();
             if (!pad.convert(report, n, mouse)) return true;
-            padButton.note("pad", mouse[1] & 1, "released");
+            padButton.note("pad", mouse[1] != 0, "released");
             report = mouse;
             n = sizeof(mouse);
         }
@@ -622,6 +622,8 @@ class AnathemaI2CHID : public IOService {
         if (!PE_parse_boot_argn("anpadsmooth", &spread, sizeof(spread)) || spread < 1 || spread > 6) spread = 3;
         h->pad.scale = (int)scale;
         h->pad.spread = spread;
+        unsigned tap = 1;           // anpadtap=0: a tap does not click
+        h->pad.tap = !PE_parse_boot_argn("anpadtap", &tap, sizeof(tap)) || tap != 0;
         unsigned mouseArg = 0;
         if (zenGesture && gesture == 1 && PE_parse_boot_argn("anpadmouse", &mouseArg, sizeof(mouseArg)) && mouseArg == 1) {
             h->mouseOnly = true;
