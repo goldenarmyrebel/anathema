@@ -214,6 +214,22 @@ public:
     uint64_t traceID = 0;
     bool screenSeen = false;
     unsigned screenOther = 0;
+    // the touchscreen under polling: what the reads return, logged every 1024 polls (about 8 s) while nothing has arrived
+    unsigned polls = 0, pollFail = 0, pollZero = 0, pollLong = 0;
+    uint8_t lastRaw[4] = {};
+    void countScreenPoll(bool ok, size_t max) {
+        ++polls;
+        if (!ok) ++pollFail;
+        else {
+            const size_t len = (size_t)buffer[0] | (size_t)buffer[1] << 8;
+            if (!len) ++pollZero;
+            else if (len > max) ++pollLong;
+            memcpy(lastRaw, buffer, sizeof(lastRaw));
+        }
+        if (!screenSeen && polls % 1024 == 0 && polls <= 16 * 1024)
+            IOLog("AnathemaI2CHID: touchscreen: %u polls: %u failed, %u said length 0, %u longer than %u, last bytes %02x %02x %02x %02x\n",
+                  polls, pollFail, pollZero, pollLong, (unsigned)max, lastRaw[0], lastRaw[1], lastRaw[2], lastRaw[3]);
+    }
     HIDDispatchTrace dispatchTrace;
     InputStats stats;
     ZenPad pad;
@@ -255,8 +271,12 @@ public:
         command(0, 0x08);           // set power: on
         command(0, 0x01);           // reset
         IOSleep(100);
-        uint8_t ack[2];
-        transfer(controller, address, nullptr, 0, ack, 2);
+        uint8_t ack[2] = {0xee, 0xee};
+        const bool acked = transfer(controller, address, nullptr, 0, ack, 2);
+        IOLog("AnathemaI2CHID: 0x%x reset: read %s %02x %02x; max input %u, input reg %u, command reg %u, data reg %u, "
+                  "report descriptor %u bytes at %u\n", (unsigned)address, acked ? "ok" : "failed", ack[0], ack[1],
+                  (unsigned)hid.max_input_length, (unsigned)hid.input_register, (unsigned)hid.command_register,
+                  (unsigned)hid.data_register, (unsigned)hid.report_desc_length, (unsigned)hid.report_desc_register);
         pad = ZenPad{};
         if (trackpad) trackpad->reset();
         if (screen) screen->reset();
@@ -272,7 +292,9 @@ public:
     // one input read; false when the device had nothing. inTick: how many reads this tick has made, with this one
     bool poll(unsigned inTick = 1) {
         size_t max = hid.max_input_length < kMaxInput ? hid.max_input_length : kMaxInput;
-        if (!transfer(controller, address, nullptr, 0, buffer, max)) return false;
+        const bool ok = transfer(controller, address, nullptr, 0, buffer, max);
+        if (screen) countScreenPoll(ok, max);
+        if (!ok) return false;
         size_t n = hid_input(buffer, max);
         if (!n) return false;
         if (traceID) {
