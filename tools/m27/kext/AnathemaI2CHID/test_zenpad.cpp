@@ -58,4 +58,45 @@ int main() {
     assert(pad.pressed);                  // held since the click above
     assert(pad.expire(mouse) && mouse[0] == 1 && !mouse[1] && !mouse[2] && !mouse[3] && !mouse[4] && !pad.pressed);
     assert(!pad.expire(mouse));
+
+    // spread: a report's movement goes out in parts that add up to it, the first at once
+    ZenPad s;
+    s.spread = 3; s.scale = 2;
+    uint8_t q[50] = {4, 3, 100, 0, 100};
+    q[28] = 1;
+    uint16_t t = 0;
+    auto at = [&](int x, int y) {
+        q[2] = x & 255; q[3] = x >> 8; q[4] = y & 255; q[5] = y >> 8;
+        t += 140; q[26] = t & 255; q[27] = t >> 8;
+        return s.convert(q, sizeof(q), mouse);
+    };
+    int sx = 0, sy = 0;
+    auto sum = [&] { sx += (int8_t)mouse[2]; sy += (int8_t)mouse[3]; };
+    assert(!at(1000, 1000));
+    assert(at(1018, 990)); sum();
+    assert(sx == 3 && sy == -2);            // 9 and -5 counts, a third each, rounded away from zero
+    assert(s.tick(mouse) && !mouse[1]); sum();
+    assert(s.tick(mouse)); sum();
+    assert(!s.tick(mouse) && sx == 9 && sy == -5);
+    // the next report comes before the parts are out: nothing is lost
+    sx = sy = 0;
+    assert(at(1078, 990)); sum();
+    assert(at(1138, 990)); sum();
+    while (s.tick(mouse)) sum();
+    assert(sx == 60 && !sy);
+    // more than one report can hold is carried over, not dropped
+    sx = sy = 0;
+    assert(at(2138, 990)); sum();
+    while (s.tick(mouse)) sum();
+    assert(sx == 500);
+    // a press sends what is left at once; a lift leaves nothing behind
+    sx = sy = 0;
+    assert(at(2198, 990)); sum();
+    q[29] = 1; assert(at(2198, 990) && mouse[1] == 1); sum();
+    assert(sx == 30 && !s.tick(mouse));
+    q[29] = 0; assert(at(2198, 990));
+    assert(at(2238, 990));
+    q[1] = 0; at(2238, 990);
+    assert(!s.tick(mouse) && !s.px);
+    assert(s.scans > 0 && s.scanSum == 140 * s.scans && !s.scanLong && !s.scanSame);
 }

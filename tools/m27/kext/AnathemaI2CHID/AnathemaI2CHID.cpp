@@ -369,6 +369,15 @@ public:
         IOLog("AnathemaI2CHID: ASUF1209 precision request accepted=%u\n", (unsigned)precision);
     }
     // every timer tick: end a press whose release was lost
+    // a tick in which the pad had nothing new: the next part of its last movement (ZenPad::tick)
+    void drain() {
+        uint8_t mouse[5];
+        if (trackpad || !precision || !pad.tick(mouse)) return;
+        if (IOBufferMemoryDescriptor *d = IOBufferMemoryDescriptor::withBytes(mouse, sizeof(mouse), kIODirectionOut)) {
+            padButton.result("pad", handleReport(d, kIOHIDReportTypeInput, 0));
+            d->release();
+        }
+    }
     void expire() {
         if (screen && screen->tick()) recoverScreen();
         uint8_t mouse[5];
@@ -399,6 +408,11 @@ public:
                 IOLog("AnathemaI2CHID: trace id=%llx %u reports while moving: %llu us apart, longest gap %u us, "
                       "%u over 20 ms, at most %u in a tick\n", (unsigned long long)traceID, stats.reports,
                       (unsigned long long)(stats.moving / stats.reports), stats.longest, stats.late, stats.burst);
+                if (precision && pad.scans) {
+                    IOLog("AnathemaI2CHID: pad's own clock: %u intervals, %u us apart, %u over 20 ms, %u repeated reports\n",
+                          pad.scans, (unsigned)((uint64_t)pad.scanSum * 100 / pad.scans), pad.scanLong, pad.scanSame);
+                    pad.scans = pad.scanSum = pad.scanLong = pad.scanSame = 0;
+                }
                 stats.clear();
             }
         }
@@ -591,6 +605,13 @@ class AnathemaI2CHID : public IOService {
         }
         h->startUp();
         if (!h->init()) { h->release(); return; }
+        // the Zenbook's pad as a relative pointer (ZenPad): anpadscale=1..8 pad units per count (3 before: slower),
+        // anpadsmooth=1..6 parts a report's movement is sent in, 4 ms apart (1 before: all at once)
+        unsigned scale = 2, spread = 3;
+        if (!PE_parse_boot_argn("anpadscale", &scale, sizeof(scale)) || scale < 1 || scale > 8) scale = 2;
+        if (!PE_parse_boot_argn("anpadsmooth", &spread, sizeof(spread)) || spread < 1 || spread > 6) spread = 3;
+        h->pad.scale = (int)scale;
+        h->pad.spread = spread;
         unsigned mouseArg = 0;
         if (zenGesture && gesture == 1 && PE_parse_boot_argn("anpadmouse", &mouseArg, sizeof(mouseArg)) && mouseArg == 1) {
             h->mouseOnly = true;
@@ -895,6 +916,7 @@ class AnathemaI2CHID : public IOService {
             unsigned n = 0;
             while (n < pace.reports() && devices[i]->poll(n + 1)) n++;
             if (n) input = true;
+            else devices[i]->drain();
             if (devices[i]->precision) precision = true;
         }
         for (int i = 0; i < count; i++) devices[i]->expire();

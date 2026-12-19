@@ -16,11 +16,19 @@ struct ZenPad {
     uint16_t lastScan = 0;
     int x = 0, y = 0, rx = 0, ry = 0;
     bool pressed = false;
+    // The pad's reports come about 14 ms apart, often later, on a 120 Hz screen: moved whole, the pointer steps. With
+    // spread > 1 a report's movement goes out in that many parts, the first at once and the rest from tick() (every 4 ms).
+    int scale = 3;              // pad units (about 33 per mm) per count of one finger's movement
+    unsigned spread = 1;
+    int px = 0, py = 0;         // movement not yet sent
+    unsigned left = 0;          // parts still to send
+    // what the pad says about itself (Scan Time, 100 us): its own report interval, to set beside the one we see
+    unsigned scans = 0, scanSum = 0, scanLong = 0, scanSame = 0;
     // no report for this long with the button down: the report of its release was lost
     enum : unsigned { kSilentMs = 500 };
     bool expire(uint8_t out[5]) {
         if (!pressed) return false;
-        pressed = false; ids = 0; rx = ry = 0;
+        pressed = false; ids = 0; rx = ry = 0; px = py = 0; left = 0;
         out[0] = 1; out[1] = out[2] = out[3] = out[4] = 0;
         return true;
     }
@@ -28,7 +36,24 @@ struct ZenPad {
         int total = residual + delta;
         int value = total / scale;
         residual = total % scale;
-        return value < -127 ? -127 : value > 127 ? 127 : value;
+        return value;
+    }
+    static int clamp(int v) { return v < -127 ? -127 : v > 127 ? 127 : v; }
+    // one of n parts of v, rounded away from zero so that small movements are not held back
+    static int part(int v, unsigned n) { return (v + (v > 0 ? (int)n - 1 : v < 0 ? 1 - (int)n : 0)) / (int)n; }
+    void take(uint8_t out[5]) {
+        const int dx = clamp(part(px, left ? left : 1)), dy = clamp(part(py, left ? left : 1));
+        px -= dx; py -= dy;
+        out[2] = (uint8_t)dx; out[3] = (uint8_t)dy;
+        if (left) left--;
+        if (!left && (px || py)) left = 1;      // more than a report holds: the rest follows
+    }
+    // a tick with no report from the pad: the next part of the last movement
+    bool tick(uint8_t out[5]) {
+        if (!px && !py) return false;
+        out[0] = 1; out[1] = pressed; out[4] = 0;
+        take(out);
+        return true;
     }
     bool convert(const uint8_t *p, size_t n, uint8_t out[5]) {
         unsigned mask = 0, active = 0;
@@ -56,16 +81,28 @@ struct ZenPad {
         const uint16_t scan = good ? (uint16_t)(p[26] | (p[27] << 8)) : 0;
         const uint16_t elapsed = (uint16_t)(scan - lastScan);
         lastScan = scan;
+        if (good && mask && mask == ids && elapsed <= 1000) {
+            scans++; scanSum += elapsed;
+            if (elapsed > 200) scanLong++;
+            if (!elapsed) scanSame++;
+        }
+        bool moved = false;
         if (!mask || mask != ids || elapsed > 1000) {
             rx = ry = 0;
         } else if (active == 1) {
-            out[2] = (uint8_t)step(sx - x, rx, 3);
-            out[3] = (uint8_t)step(sy - y, ry, 3);
+            const int dx = step(sx - x, rx, scale), dy = step(sy - y, ry, scale);
+            px += dx; py += dy;
+            moved = dx || dy;
         } else {
             // Sum of two coordinates, 60 units per finger per wheel tick.
-            out[4] = (uint8_t)step(y - sy, ry, 120);
+            out[4] = (uint8_t)clamp(step(y - sy, ry, 120));
         }
         ids = mask; x = sx; y = sy;
+        // a lift, a new finger or the button: what is still to go goes now, so a click lands where the pointer was going
+        if (!mask || change) left = 1;
+        else if (moved) left = spread;
+        if (px || py) take(out);
+        if (!mask) { px = py = 0; left = 0; }
         return change || out[2] || out[3] || out[4];
     }
 };
