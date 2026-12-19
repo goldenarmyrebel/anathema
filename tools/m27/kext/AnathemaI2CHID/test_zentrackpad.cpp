@@ -207,4 +207,12 @@ int main() {
     // so a report of up to 1 + 1387 bytes passes, and ours are shorter than that but longer than the mouse's 8
     assert(ZenTrackpad::kReportSize <= 1388 && ZenTrackpad::kReportSize > 8);
     assert(ZenTrackpad::kProduct == 0x340 && ZenTrackpad::kVendor == 0x5ac);
+
+    // a click held when the reports stop is let go once, finger and button
+    ZenTrackpad s;
+    pad(p, {{1, true, true, 2000, 1500}}, 100); p[29] = 1;
+    s.convert(p, 50, r);
+    assert(r.count == 1 && r.bytes[0][1] == 1 && s.pressed && s.mask);
+    assert(s.expire(r) && r.count == 3 && !r.bytes[0][1] && finger(r.bytes[0], 0).state == 7 && !s.pressed && !s.mask);
+    assert(!s.expire(r) && !r.count);
 }

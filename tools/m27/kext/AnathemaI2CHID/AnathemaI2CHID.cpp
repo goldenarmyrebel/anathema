@@ -109,6 +109,7 @@ public:
     uint32_t location = 0;
     volatile uint8_t asked = 0;         // what feature report 1 was last asked about
     unsigned seen = 0, sent = 0;        // reports the host asked for (logged, at most kLogged), frames we gave it
+    uint64_t lastFed = 0;
     enum { kLogged = 64 };
 
     IOReturn newReportDescriptor(IOMemoryDescriptor **descriptor) const override {
@@ -169,7 +170,15 @@ public:
     // one precision report of the pad (report ID 4, 50 bytes)
     void feed(const uint8_t *p, size_t n) {
         ZenTrackpad::Reports r;
+        lastFed = nowMs();
         mt.convert(p, n, r);
+        emit(r);
+    }
+    // every timer tick: a click or drag must not stick when the release report was lost
+    void expire() {
+        ZenTrackpad::Reports r;
+        if (nowMs() - lastFed <= ZenTrackpad::kSilentMs || !mt.expire(r)) return;
+        IOLog("AnathemaI2CHID: trackpad: NO RELEASE REPORT CAME, letting go\n");
         emit(r);
     }
     // after the pad was reset: end what Apple thinks is still down, and begin again
@@ -380,6 +389,7 @@ public:
     }
     void expire() {
         if (screen && screen->tick()) recoverScreen();
+        if (trackpad) trackpad->expire();
         uint8_t mouse[5];
         if (trackpad || !pad.pressed || nowMs() - padFed <= ZenPad::kSilentMs || !pad.expire(mouse)) return;
         padButton.note("pad", false, "NO RELEASE REPORT CAME");

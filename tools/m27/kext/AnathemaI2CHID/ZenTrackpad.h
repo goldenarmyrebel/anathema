@@ -187,6 +187,16 @@ struct ZenTrackpad {
         mask = cur;
     }
 
+    // the reports stopped with a finger or the button down: their release was lost. Ends the touch; false if none was
+    enum : unsigned { kSilentMs = 500 };
+    bool expire(Reports &out) {
+        out.count = 0;
+        if (!mask && !pressed) return false;
+        lift(out, ticks / 10);
+        mask = 0;
+        return true;
+    }
+
     // everything that is down goes up, at ms
     void lift(Reports &out, uint32_t ms) {
         Finger f[kFrameFingers];
