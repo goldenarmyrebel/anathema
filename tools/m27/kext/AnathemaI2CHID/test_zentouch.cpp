@@ -79,6 +79,31 @@ int main() {
         r = go(z, {{0, true, 500, 500}}, 170);                              // a new touch clicks again
         assert(r.count == 2 && rep(r, 1).buttons == 1);
     }
+    {   // the lift report is lost: the button must not stay down
+        ZenTouch z;
+        ZenTouch::Reports r;
+        assert(!z.expire(r) && r.count == 0);                               // nothing down, nothing to end
+        go(z, {{0, true, 800, 800}}, 10);
+        assert(z.left);
+        assert(z.expire(r) && r.count == 1 && rep(r, 0).buttons == 0 && rep(r, 0).x == ZenTouch::absX(800) && !z.left);
+        assert(!z.expire(r) && r.count == 0);                               // once
+        r = go(z, {{0, true, 2000, 900}}, 9000);                            // the next touch is a new click, not a drag there
+        assert(r.count == 2 && rep(r, 0).buttons == 0 && rep(r, 1).buttons == 1 && rep(r, 0).x == ZenTouch::absX(2000));
+        go(z, {{0, true, 800, 800}, {1, true, 900, 800}}, 9100);            // a scroll that ends in silence starts afresh too
+        assert(!z.left && z.expire(r) && r.count == 0);
+        r = go(z, {{0, true, 500, 500}}, 12000);
+        assert(r.count == 2 && rep(r, 1).buttons == 1);
+    }
+    {   // a tap that wobbles is a click in one place; past the slop the pointer follows, and keeps following on the way back
+        ZenTouch z;
+        go(z, {{0, true, 800, 800}}, 10);
+        auto r = go(z, {{0, true, 800 + ZenTouch::kSlop, 800 - ZenTouch::kSlop}}, 90);
+        assert(r.count == 1 && rep(r, 0).buttons == 1 && rep(r, 0).x == ZenTouch::absX(800) && rep(r, 0).y == ZenTouch::absY(800));
+        r = go(z, {{0, true, 801 + ZenTouch::kSlop, 800}}, 170);
+        assert(rep(r, 0).x == ZenTouch::absX(801 + ZenTouch::kSlop));
+        r = go(z, {{0, true, 801, 800}}, 250);
+        assert(rep(r, 0).x == ZenTouch::absX(801));
+    }
     {   // a gap of more than 100 ms restarts the scroll rather than jumping
         ZenTouch z;
         go(z, {{0, true, 1000, 1000}, {1, true, 1100, 1000}}, 10);

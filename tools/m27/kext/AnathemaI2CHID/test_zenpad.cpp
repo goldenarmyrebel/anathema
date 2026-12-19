@@ -53,4 +53,9 @@ int main() {
     assert(!sample()); // stale pair must not scroll
     p[4] += 60; p[9] += 60;
     assert(sample() && mouse[4] == 255);
+
+    // the report of a release is lost: the button is let go once, with no movement
+    assert(pad.pressed);                  // held since the click above
+    assert(pad.expire(mouse) && mouse[0] == 1 && !mouse[1] && !mouse[2] && !mouse[3] && !mouse[4] && !pad.pressed);
+    assert(!pad.expire(mouse));
 }

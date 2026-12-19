@@ -24,6 +24,31 @@
 
 enum { kMaxDevices = 4, kMaxInput = 1024 };
 
+static uint64_t nowMs() {
+    uint64_t ns = 0;
+    absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
+    return ns / 1000000;
+}
+
+/* every press and release of the pointer's button, by device: after "nothing clicks", the log then says whether a button was
+ * left down, or whether clicks still went in and the system did nothing with them. The first 400, then every 32nd. */
+struct ButtonLog {
+    unsigned changes = 0, refused = 0;
+    uint64_t since = 0;
+    bool down = false;
+    void note(const char *who, bool now, const char *why) {
+        if (now == down) return;
+        const uint64_t ms = nowMs(), held = since ? ms - since : 0;
+        down = now; since = ms;
+        if (++changes > 400 && changes % 32) return;
+        if (now) IOLog("AnathemaI2CHID: %s: button down (change %u)\n", who, changes);
+        else IOLog("AnathemaI2CHID: %s: button up after %llu ms, %s (change %u)\n", who, (unsigned long long)held, why, changes);
+    }
+    void result(const char *who, IOReturn r) {
+        if (r != kIOReturnSuccess && refused++ < 16) IOLog("AnathemaI2CHID: %s: the system refused a report: %x\n", who, (unsigned)r);
+    }
+};
+
 static OSObject *evaluate(IORegistryEntry *e, const char *name, OSObject **args = nullptr, IOItemCount count = 0) {
     if (!e || !e->metaCast("IOACPIPlatformDevice")) return nullptr;
     OSObject *result = nullptr;
@@ -167,6 +192,8 @@ public:
     ZenTouch touch;
     uint32_t location = 0;
     unsigned sent = 0, fed = 0;
+    uint64_t lastFed = 0;
+    ButtonLog button;
 
     IOReturn newReportDescriptor(IOMemoryDescriptor **descriptor) const override {
         IOBufferMemoryDescriptor *d = IOBufferMemoryDescriptor::withBytes(ZenTouch::kDescriptor,
@@ -194,16 +221,31 @@ public:
             IOLog("AnathemaI2CHID: touchscreen: report %u: %u contacts, first flags %02x at %u,%u -> %u pointer report%s, "
                   "button %u at %d,%d\n", fed, (unsigned)p[60], (unsigned)p[1], (unsigned)(p[4] | p[5] << 8), (unsigned)(p[8] | p[9] << 8),
                   r.count, r.count == 1 ? "" : "s", (unsigned)touch.left, touch.px, touch.py);
+        lastFed = nowMs();
+        emit(r, n == ZenTouch::kLength && p[60] <= ZenTouch::kFingers ? "lifted" : "a report that made no sense");
+    }
+    // the finger's last report is too old: it left and the report that said so never came
+    void tick() {
+        ZenTouch::Reports r;
+        if ((touch.mask || touch.left) && nowMs() - lastFed > ZenTouch::kSilentMs && touch.expire(r)) emit(r, "NO LIFT REPORT CAME");
+    }
+    void emit(const ZenTouch::Reports &r, const char *why) {
         for (unsigned i = 0; i < r.count; ++i) {
+            button.note("touchscreen", r.bytes[i][1] & 1, why);
             IOBufferMemoryDescriptor *d = IOBufferMemoryDescriptor::withBytes(r.bytes[i], ZenTouch::kReport,
                                                                               kIODirectionOut);
             if (!d) continue;
             const IOReturn result = handleReport(d, kIOHIDReportTypeInput, 0);
             if (!sent++) IOLog("AnathemaI2CHID: touchscreen: first report, handleReport status %x\n", (unsigned)result);
+            button.result("touchscreen", result);
             d->release();
         }
     }
-    void reset() { touch = ZenTouch{}; }
+    void reset() {                  // after the screen was reset (wake): let go of what is down first
+        ZenTouch::Reports r;
+        if (touch.expire(r)) emit(r, "reset");
+        touch = ZenTouch{};
+    }
 };
 OSDefineMetaClassAndStructors(AnathemaTouchDevice, IOHIDDevice)
 
@@ -239,6 +281,8 @@ public:
     HIDDispatchTrace dispatchTrace;
     InputStats stats;
     ZenPad pad;
+    uint64_t padFed = 0;
+    ButtonLog padButton;
     AnathemaTouchDevice *screen = nullptr;  // antouch=1: report 1 of the ELAN9008 goes there, as a pointer
     AnathemaPadDevice *trackpad = nullptr;  // anpadgesture=2: the precision reports go there, as fingers
     bool precision = false;
@@ -295,6 +339,17 @@ public:
         precision = transfer(controller, address, cmd, sizeof(cmd), nullptr, 0);
         IOLog("AnathemaI2CHID: ASUF1209 precision request accepted=%u\n", (unsigned)precision);
     }
+    // every timer tick: end a press whose release was lost
+    void expire() {
+        if (screen) screen->tick();
+        uint8_t mouse[5];
+        if (trackpad || !pad.pressed || nowMs() - padFed <= ZenPad::kSilentMs || !pad.expire(mouse)) return;
+        padButton.note("pad", false, "NO RELEASE REPORT CAME");
+        if (IOBufferMemoryDescriptor *d = IOBufferMemoryDescriptor::withBytes(mouse, sizeof(mouse), kIODirectionOut)) {
+            padButton.result("pad", handleReport(d, kIOHIDReportTypeInput, 0));
+            d->release();
+        }
+    }
     // one input read; false when the device had nothing. inTick: how many reads this tick has made, with this one
     bool poll(unsigned inTick = 1) {
         size_t max = hid.max_input_length < kMaxInput ? hid.max_input_length : kMaxInput;
@@ -331,7 +386,9 @@ public:
                 trackpad->feed(report, n);
                 return true;
             }
+            padFed = nowMs();
             if (!pad.convert(report, n, mouse)) return true;
+            padButton.note("pad", mouse[1] & 1, "released");
             report = mouse;
             n = sizeof(mouse);
         }
@@ -339,6 +396,7 @@ public:
         if (!d) return true;
         // The return status describes this call, not a delivered input event.
         const IOReturn result = handleReport(d, kIOHIDReportTypeInput, 0);
+        if (precision) padButton.result("pad", result);
         const unsigned events = dispatchTrace.record(traceID != 0, result == kIOReturnSuccess);
         if (events & HIDDispatchTrace::FirstAttempt)
             IOLog("AnathemaI2CHID: trace id=%llx first handleReport status=%x\n",
@@ -585,6 +643,7 @@ class AnathemaI2CHID : public IOService {
         }
         if (h->interrupt && loop->addEventSource(h->interrupt) != kIOReturnSuccess) OSSafeReleaseNULL(h->interrupt);
         if (h->interrupt) h->interrupt->enable(); else polled = true;
+        if (h->screen) polled = true;       // the timer also ends a touch whose lift was lost (tick)
         IOLog("AnathemaI2CHID: %04x:%04x at 0x%x, %s\n", h->hid.vendor, h->hid.product, address,
               h->interrupt ? "interrupt" : "polled");
     }
@@ -758,6 +817,7 @@ class AnathemaI2CHID : public IOService {
             if (n) input = true;
             if (devices[i]->precision) precision = true;
         }
+        for (int i = 0; i < count; i++) devices[i]->expire();
         unsigned ms = pace.next(input);
         startTimer(precision ? (unsigned)PollPace::kActiveMs : ms);
     }

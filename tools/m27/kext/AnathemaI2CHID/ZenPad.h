@@ -16,6 +16,14 @@ struct ZenPad {
     uint16_t lastScan = 0;
     int x = 0, y = 0, rx = 0, ry = 0;
     bool pressed = false;
+    // no report for this long with the button down: the report of its release was lost
+    enum : unsigned { kSilentMs = 500 };
+    bool expire(uint8_t out[5]) {
+        if (!pressed) return false;
+        pressed = false; ids = 0; rx = ry = 0;
+        out[0] = 1; out[1] = out[2] = out[3] = out[4] = 0;
+        return true;
+    }
     static int step(int delta, int &residual, int scale) {
         int total = residual + delta;
         int value = total / scale;
