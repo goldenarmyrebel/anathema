@@ -41,7 +41,7 @@ int main() {
     assert(!zenbook_poll_pad(1, "I2CC", "ETPD", 0x15, 2));
     assert(zenbook_mt_pad(2, "I2CC", "ETPD", 0x15, 1));                 // anpadgesture=2 is its own mode
     assert(!zenbook_mt_pad(1, "I2CC", "ETPD", 0x15, 1) && !zenbook_poll_pad(2, "I2CC", "ETPD", 0x15, 1));
-    assert(zenbook_touch(1, "I2CA", "TPL0") && !zenbook_touch(0, "I2CA", "TPL0") && zenbook_touch(2, "I2CA", "TPL0") && !zenbook_touch(3, "I2CA", "TPL0") &&
+    assert(zenbook_touch(1, "I2CA", "TPL0") && !zenbook_touch(0, "I2CA", "TPL0") && zenbook_touch(2, "I2CA", "TPL0") && zenbook_touch(3, "I2CA", "TPL0") && !zenbook_touch(4, "I2CA", "TPL0") &&
            !zenbook_touch(1, "I2CC", "ETPD") && !zenbook_touch(1, "I2CA", "ETPD") && !zenbook_touch(1, nullptr, "TPL0"));
     assert(!zenbook_mt_pad(2, "I2CA", "TPL0", 0x10, 1) && !zenbook_mt_pad(2, "I2CC", "ETPD", 0x15, 2));
     assert(!zenbook_mt_pad(0, "I2CC", "ETPD", 0x15, 1) && !zenbook_mt_pad(2, nullptr, "ETPD", 0x15, 1));
@@ -179,6 +179,22 @@ int main() {
             now = due;
         }
         assert(drain ? worst <= 2 : worst > 50);
+    }
+
+    {   // antouch=2: every tick reads, whatever the pin says
+        ScreenGate g;
+        for (int i = 0; i < 500; i++) assert(g.read(false));
+        assert(!g.report(false) && g.low == 0 && g.ticks == 500);
+    }
+    {   // antouch=3: one blind read a second with the pin high, every tick with it low
+        ScreenGate g; g.gated = true;
+        unsigned reads = 0;
+        for (unsigned i = 0; i < 10 * ScreenGate::kBlind; i++) reads += g.read(false);
+        assert(reads == 10);
+        for (int i = 0; i < 50; i++) assert(g.read(true) && !g.report(true));
+        assert(g.gated && g.low == 50 && !g.read(false));
+        assert(!g.report(false) && !g.report(false) && g.gated);
+        assert(g.report(false) && !g.gated && g.read(false) && !g.report(false));    // the pin means nothing: open, once
     }
 
     InputStats stats;

@@ -220,13 +220,38 @@ inline bool zenbook_poll_pad(unsigned flag, const char *bus, const char *child, 
 }
 // antouch=1: the ELAN9008 touchscreen, I2CA.TPL0 (ZenTouch.h); its address is read from _CRS, not required here.
 // antouch=2: the same, read by polling and not by its GPIO interrupt (the pad's interrupt never came on this machine either)
+// antouch=3: polled too, but read only while its interrupt pin is low (ScreenGate)
 inline bool zenbook_touch(unsigned flag, const char *bus, const char *child) {
-    return (flag == 1 || flag == 2) && bus && child && !__builtin_strcmp(bus, "I2CA") && !__builtin_strcmp(child, "TPL0");
+    return flag >= 1 && flag <= 3 && bus && child && !__builtin_strcmp(bus, "I2CA") && !__builtin_strcmp(child, "TPL0");
 }
 // anpadgesture=2: the same pad, its fingers given to Apple's multitouch stack (ZenTrackpad.h)
 inline bool zenbook_mt_pad(unsigned flag, const char *bus, const char *child, unsigned address, unsigned reg) {
     return zenbook_pad(flag, 2, bus, child, address, reg);
 }
+
+/* When a polled touchscreen is read. HID over I2C says: when the device pulls its interrupt line low, and not before. antouch=2
+ * read it 125 times a second regardless; on the laptop the screen then sent 9 reports of its first touch and never another.
+ * Gated: only while the pin is low, with one blind read a second in case the pin means nothing here; three reports that came
+ * with the pin high show that it does, and the gate opens for good. */
+struct ScreenGate {
+    enum : unsigned { kBlind = 125, kStray = 3 };
+    bool gated = false;
+    unsigned ticks = 0, low = 0, stray = 0, since = 0;
+
+    bool read(bool pinLow) {
+        ++ticks;
+        if (pinLow) { ++low; since = 0; return true; }
+        if (!gated) return true;
+        if (++since < kBlind) return false;
+        since = 0;
+        return true;
+    }
+    bool report(bool pinLow) {              /* a report came; true: the gate was just given up */
+        if (pinLow || !gated || ++stray < kStray) return false;
+        gated = false;
+        return true;
+    }
+};
 
 /* How often a device without an interrupt is read, in ms. It may make reports faster than we read them, and keeps
  * those we are late for: one read per tick then runs ever further behind the finger. So each tick reads until the
