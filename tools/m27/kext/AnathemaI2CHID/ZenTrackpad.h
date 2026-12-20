@@ -22,7 +22,7 @@
 // Nothing of this has been run on a Mac or on the laptop.
 struct ZenTrackpad {
     enum : unsigned { kPadFingers = 5, kFrameFingers = 6, kHeader = 12, kFinger = 9,
-                      kReportSize = kHeader + kFinger * kFrameFingers, kMaxReports = 4 };
+                      kReportSize = kHeader + kFinger * kFrameFingers, kMaxReports = 4, kFeatureMax = 80 };
     enum : uint8_t { kInactive = 0, kStart = 3, kActive = 4, kStop = 7 };    // near = 2, transition = 1, contact = 4
     // the pad: logical range of ASUF1209 and its size in 0.01 mm, from Windows' parse of its descriptor
     enum : int { kPadMaxX = 4762, kPadMaxY = 3099, kSurfaceW = 14750, kSurfaceH = 9600 };
@@ -54,20 +54,25 @@ struct ZenTrackpad {
         0x05, 0x01, 0x09, 0x30, 0x09, 0x31, 0x15, 0x81, 0x25, 0x7f, 0x75, 0x08, 0x95, 0x02, 0x81, 0x06,   // X, Y
         0x75, 0x08, 0x95, 0x04, 0x81, 0x03,                     //     4 bytes: byte 7 is the touch state
         0xc0, 0xc0,
+        0x05, 0x0d, 0x09, 0x05, 0xa1, 0x01,                     // Digitizer, Touch Pad, Application (never sent)
+        0x06, 0x00, 0xff, 0x09, 0x0c, 0x15, 0x00, 0x26, 0xff, 0x00, 0x75, 0x08, 0x95, 0x10, 0x85, 0x3f, 0x81, 0x22,
+        0xc0,
         0x06, 0x00, 0xff, 0x09, 0x0c, 0xa1, 0x01,               // vendor page, usage 0x0c, Application
         0x85, 0x44, 0x15, 0x00, 0x26, 0xff, 0x00, 0x75, 0x08, 0x96, 0x6b, 0x05, 0x81, 0x00,   //   Report ID 44, 1387 bytes
         0xc0,
     };
 
     // ---- feature reports: the answer to GET_REPORT id, with its ID first; 0 for one we do not have
-    static size_t feature(uint8_t id, uint8_t *out) {
+    static size_t feature(uint8_t id, uint8_t *out) {      // out: kFeatureMax bytes
         static const uint8_t d3[] = {0xd3, 0x01, 0x16, 0x1e, 0x03, 0x95, 0x00, 0x14, 0x1e, 0x62, 0x05, 0x00, 0x00};
         static const uint8_t d0[] = {0xd0, 0x02, 0x01, 0x00, 0x14, 0x01, 0x00, 0x1e, 0x00, 0x02, 0x14, 0x02, 0x01,
                                      0x0e, 0x02, 0x00};
         static const uint8_t a1[] = {0xa1, 0x00, 0x00, 0x05, 0x00, 0xfc, 0x01};
         const uint8_t *src = nullptr;
         size_t n = 0;
-        uint8_t d9[9];
+        // the surface (width, height) and the sensor's rectangle on it, a Magic Trackpad 2's scaled to this pad
+        static const uint8_t d9[17] = {0xd9, kSurfaceW & 0xff, kSurfaceW >> 8, 0, 0, kSurfaceH & 0xff, kSurfaceH >> 8,
+                                       0, 0, 0xd5, 0xe4, 0x69, 0xff, 0x10, 0x1d, 0xd1, 0x21};
         switch (id) {
         case 0x00: { static const uint8_t v[] = {0x00, 0x01}; src = v; n = sizeof(v); break; }
         case 0x02: { static const uint8_t v[] = {0x02, 0x01}; src = v; n = sizeof(v); break; }
@@ -77,13 +82,20 @@ struct ZenTrackpad {
         case 0xd1: { static const uint8_t v[] = {0xd1, 0x81}; src = v; n = sizeof(v); break; }
         case 0xd3: src = d3; n = sizeof(d3); break;
         case 0xa1: src = a1; n = sizeof(a1); break;
-        case 0xd9:      // width and height in 0.01 mm; no region rectangle behind them (Apple reads it only if present)
-            d9[0] = 0xd9;
-            for (unsigned i = 0; i < 4; ++i) {
-                d9[1 + i] = (uint8_t)((unsigned)kSurfaceW >> (8 * i));
-                d9[5 + i] = (uint8_t)((unsigned)kSurfaceH >> (8 * i));
+        case 0xd9: src = d9; n = sizeof(d9); break;
+        case 0xdb: {    // several of the above in one, each behind its length (the last without): asked first
+            static const uint8_t list[] = {0xd1, 0xd3, 0xd0, 0xa1, 0xd9, 0x7f};
+            size_t at = 0;
+            out[at++] = 0xdb;
+            out[at++] = 0x01;
+            for (unsigned i = 0; i < sizeof(list); ++i) {
+                uint8_t one[kFeatureMax];
+                const size_t len = feature(list[i], one);
+                if (i + 1 < sizeof(list)) { out[at++] = (uint8_t)len; out[at++] = 0; }
+                for (size_t k = 0; k < len; ++k) out[at++] = one[k];
             }
-            src = d9; n = sizeof(d9); break;
+            return at;
+        }
         default: return 0;
         }
         for (size_t i = 0; i < n; ++i) out[i] = src[i];
@@ -91,10 +103,11 @@ struct ZenTrackpad {
     }
     // GET_REPORT 1 after SET_REPORT {1, asked}: {1, asked, status, length of that report without its ID, as 16 bits}
     static size_t answer(uint8_t asked, uint8_t out[5]) {
-        uint8_t scratch[16];
+        uint8_t scratch[kFeatureMax];
         const size_t n = feature(asked, scratch);
         out[0] = 1; out[1] = asked; out[2] = 0;
-        out[3] = n ? (uint8_t)(n - 1) : 0; out[4] = 0;
+        // for DB the length Apple was seen to accept is one more than the bytes (VoodooInput's answer)
+        out[3] = n ? (uint8_t)(asked == 0xdb ? n + 1 : n - 1) : 0; out[4] = 0;
         return 5;
     }
 

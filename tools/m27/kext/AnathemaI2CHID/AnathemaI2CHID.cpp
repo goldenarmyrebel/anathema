@@ -125,7 +125,7 @@ public:
     OSString *newSerialNumberString() const override { return OSString::withCString("Anathema ASUF1209"); }
     OSNumber *newVendorIDNumber() const override { return OSNumber::withNumber(ZenTrackpad::kVendor, 32); }
     OSNumber *newProductIDNumber() const override { return OSNumber::withNumber(product, 32); }
-    OSNumber *newVersionNumber() const override { return OSNumber::withNumber(0x100, 32); }
+    OSNumber *newVersionNumber() const override { return OSNumber::withNumber(0x804, 32); }
     OSNumber *newLocationIDNumber() const override { return OSNumber::withNumber(location, 32); }
     OSNumber *newPrimaryUsagePageNumber() const override { return OSNumber::withNumber(kHIDPage_GenericDesktop, 32); }
     OSNumber *newPrimaryUsageNumber() const override { return OSNumber::withNumber(kHIDUsage_GD_Mouse, 32); }
@@ -151,7 +151,7 @@ public:
     }
     IOReturn getReport(IOMemoryDescriptor *report, IOHIDReportType type, IOOptionBits options = 0) override {
         const unsigned id = options & 0xff;
-        uint8_t out[32];
+        uint8_t out[ZenTrackpad::kFeatureMax];
         const size_t n = id == 1 ? ZenTrackpad::answer(asked, out) : ZenTrackpad::feature((uint8_t)id, out);
         const IOReturn result = n && report ? kIOReturnSuccess : kIOReturnUnsupported;
         if (result == kIOReturnSuccess) report->writeBytes(0, out, n);
@@ -165,7 +165,28 @@ public:
             const IOReturn result = handleReport(d, kIOHIDReportTypeInput, 0);
             if (!sent++) IOLog("AnathemaI2CHID: trackpad: first frame, handleReport status %x\n", (unsigned)result);
             d->release();
+            if (sent == 200 || sent == 2000) whoListens();
         }
+    }
+    // the frames go on through AppleMultitouchDevice to whatever opened it; without one there is no pointer
+    void whoListens() {
+        IORegistryIterator *it = IORegistryIterator::iterateOver(gIOServicePlane, kIORegistryIterateRecursively);
+        if (!it) return;
+        unsigned devices = 0, clients = 0;
+        while (IORegistryEntry *e = it->getNextObject()) {
+            if (!e->metaCast("AppleMultitouchDevice")) continue;
+            devices++;
+            if (OSIterator *c = e->getChildIterator(gIOServicePlane)) {
+                while (OSObject *o = c->getNextObject()) {
+                    clients++;
+                    IOLog("AnathemaI2CHID: trackpad: the multitouch device has %s\n", o->getMetaClass()->getClassName());
+                }
+                c->release();
+            }
+        }
+        it->release();
+        IOLog("AnathemaI2CHID: trackpad: %u frames sent, %u multitouch devices, %u clients of them\n", sent, devices,
+              clients);
     }
     // one precision report of the pad (report ID 4, 50 bytes)
     void feed(const uint8_t *p, size_t n) {

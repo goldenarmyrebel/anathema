@@ -172,7 +172,7 @@ int main() {
     assert(stamp(r.bytes[0]) == 19);                                                               // the field wraps: 21 bits
 
     // feature reports: the sizes the question gives are those of the answers; D9 is the pad's size; unknown ones are none
-    uint8_t out[32], q[5];
+    uint8_t out[ZenTrackpad::kFeatureMax], q[5];
     const uint8_t ids[] = {0x00, 0x02, 0x7f, 0xa1, 0xc8, 0xd0, 0xd1, 0xd3, 0xd9};
     for (uint8_t id : ids) {
         size_t n = ZenTrackpad::feature(id, out);
@@ -180,9 +180,9 @@ int main() {
         ZenTrackpad::answer(id, q);
         assert(q[0] == 1 && q[1] == id && q[2] == 0 && q[3] == n - 1 && q[4] == 0);
     }
-    assert(ZenTrackpad::feature(0xdb, out) == 0 && ZenTrackpad::feature(0x31, out) == 0);
-    ZenTrackpad::answer(0xdb, q); assert(q[1] == 0xdb && q[3] == 0);
-    assert(ZenTrackpad::feature(0xd9, out) == 9 && (out[1] | out[2] << 8) == 14750 && !out[3] && !out[4] &&
+    assert(ZenTrackpad::feature(0x73, out) == 0 && ZenTrackpad::feature(0x31, out) == 0);
+    ZenTrackpad::answer(0x73, q); assert(q[1] == 0x73 && q[3] == 0);
+    assert(ZenTrackpad::feature(0xd9, out) == 17 && (out[1] | out[2] << 8) == 14750 && !out[3] && !out[4] &&
            (out[5] | out[6] << 8) == 9600 && !out[7] && !out[8]);
     assert(ZenTrackpad::feature(0xd1, out) == 2 && out[1] == 0x81);
 
@@ -203,10 +203,18 @@ int main() {
         if (type == 0 && tag == 8) { (id == 2 ? report2 : report44) += size * count; }
         i += 1 + len;
     }
-    assert(depth == 0 && report2 == 3 + 5 + 16 + 32 && report44 == 8 * 1387);
+    assert(depth == 0 && report2 == 3 + 5 + 16 + 32 && report44 == 8 * 1387 + 8 * 16);
     // so a report of up to 1 + 1387 bytes passes, and ours are shorter than that but longer than the mouse's 8
     assert(ZenTrackpad::kReportSize <= 1388 && ZenTrackpad::kReportSize > 8);
     assert(ZenTrackpad::kProduct == 0x340 && ZenTrackpad::kVendor == 0x5ac);
+
+    // the surface report carries the sensor's rectangle, and DB holds the others behind their lengths
+    uint8_t all[ZenTrackpad::kFeatureMax], one[ZenTrackpad::kFeatureMax], a[5];
+    assert(ZenTrackpad::feature(0xd9, one) == 17 && (one[1] | one[2] << 8) == 14750 && (one[5] | one[6] << 8) == 9600);
+    assert(ZenTrackpad::feature(0xdb, all) == 72 && all[0] == 0xdb && all[1] == 1 && all[2] == 2 && all[3] == 0 &&
+           all[4] == 0xd1 && all[6] == 13 && all[8] == 0xd3 && all[50] == 0xd9 && all[67] == 0x7f);
+    ZenTrackpad::answer(0xdb, a);
+    assert(a[1] == 0xdb && a[3] == 0x49);
 
     // a click held when the reports stop is let go once, finger and button
     ZenTrackpad s;
