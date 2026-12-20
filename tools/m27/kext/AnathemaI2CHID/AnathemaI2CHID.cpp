@@ -641,10 +641,11 @@ class AnathemaI2CHID : public IOService {
         h->startUp();
         if (!h->init()) { h->release(); return; }
         // the Zenbook's pad as a relative pointer (ZenPad): anpadscale=1..8 pad units per count (3 before: slower),
-        // anpadsmooth=1..6 parts a report's movement is sent in, 4 ms apart (1 before: all at once)
-        unsigned scale = 2, spread = 3;
+        // anpadsmooth=1..6 parts a report's movement is sent in, 4 ms apart. 1 (all at once): read on its interrupt
+        // pin the pad reports every 5 ms, and more events only load a desktop drawn without the GPU
+        unsigned scale = 2, spread = 1;
         if (!PE_parse_boot_argn("anpadscale", &scale, sizeof(scale)) || scale < 1 || scale > 8) scale = 2;
-        if (!PE_parse_boot_argn("anpadsmooth", &spread, sizeof(spread)) || spread < 1 || spread > 6) spread = 3;
+        if (!PE_parse_boot_argn("anpadsmooth", &spread, sizeof(spread)) || spread < 1 || spread > 6) spread = 1;
         h->pad.scale = (int)scale;
         h->pad.spread = spread;
         unsigned tap = 1;           // anpadtap=0: a tap does not click
