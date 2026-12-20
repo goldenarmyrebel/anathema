@@ -299,6 +299,7 @@ public:
     // the touchscreen under polling: what the reads return, logged after 1024 quiet ticks (about 8 s) and each time the quiet has
     // doubled, also after it has worked: a screen that stopped must not look like one nobody touches
     ScreenGate gate;
+    unsigned emptyReads = 0;
     volatile uint32_t *pin = nullptr;       // the GPIO controller's register of the screen's interrupt pin, only ever read
     unsigned quiet = 0, quietLow = 0, recoveries = 0;
     uint64_t recovered = 0;
@@ -422,16 +423,15 @@ public:
     // one input read; false when the device had nothing. inTick: how many reads this tick has made, with this one
     bool poll(unsigned inTick = 1) {
         size_t max = hid.max_input_length < kMaxInput ? hid.max_input_length : kMaxInput;
-        const bool low = screen && pinLow();
-        if (screen && !interrupt) {
-            if (inTick == 1) countQuiet(low);
-            if (!gate.read(low)) return false;
-        }
+        const bool low = pinLow();          // false for a device without a pin
+        if (screen && !interrupt && inTick == 1) countQuiet(low);
+        // the touchscreen, and the pad with anpadgate (ScreenGate): read when the device asks, not on every tick
+        if (!interrupt && gate.gated && !gate.read(low)) return false;
         const bool ok = transfer(controller, address, nullptr, 0, buffer, max);
         if (screen) countScreenPoll(ok, max);
         if (!ok) return false;
         size_t n = hid_input(buffer, max);
-        if (!n) return false;
+        if (!n) { emptyReads++; return false; }
         if (traceID) {
             uint64_t ns;
             absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
@@ -439,6 +439,11 @@ public:
                 IOLog("AnathemaI2CHID: trace id=%llx %u reports while moving: %llu us apart, longest gap %u us, "
                       "%u over 20 ms, at most %u in a tick\n", (unsigned long long)traceID, stats.reports,
                       (unsigned long long)(stats.moving / stats.reports), stats.longest, stats.late, stats.burst);
+                if (precision) {
+                    IOLog("AnathemaI2CHID: pad reads with nothing since the last line: %u, pin %s\n", emptyReads,
+                          !pin ? "not read" : gate.gated ? "gates the reads" : "read but not gating");
+                    emptyReads = 0;
+                }
                 if (precision && pad.scans) {
                     IOLog("AnathemaI2CHID: pad's own clock: %u intervals, %u us apart, %u over 20 ms, %u repeated reports\n",
                           pad.scans, (unsigned)((uint64_t)pad.scanSum * 100 / pad.scans), pad.scanLong, pad.scanSame);
@@ -456,11 +461,10 @@ public:
         }
         if (screen && report[0] != 1 && screenOther++ < 4)
             IOLog("AnathemaI2CHID: touchscreen: report id %u of %u bytes is not the one ZenTouch reads (1)\n", (unsigned)report[0], (unsigned)n);
-        if (screen) {
-            quiet = quietLow = 0;
-            if (gate.report(low))
-                IOLog("AnathemaI2CHID: touchscreen: reports come with the pin high: reading without it from now on\n");
-        }
+        if (screen) quiet = quietLow = 0;
+        if (gate.report(low))
+            IOLog("AnathemaI2CHID: %s: reports come with the pin high: reading without it from now on\n",
+                  screen ? "touchscreen" : "pad");
         if (screen && report[0] == 1) {
             screen->feed(report, n);
             return true;
@@ -727,6 +731,12 @@ class AnathemaI2CHID : public IOService {
             IOLog("AnathemaI2CHID: I2CC.ETPD polling override, GPIO bypassed\n");
             pace.fast = true;
             h->interrupt = nullptr;
+            // read it only while its pin is low, as the touchscreen (which reports evenly, where the pad stalled 40 ms)
+            unsigned padGate = 1;
+            if (!PE_parse_boot_argn("anpadgate", &padGate, sizeof(padGate)) || padGate) {
+                h->pin = pinRegister(child);
+                h->gate.gated = h->pin != nullptr;
+            }
         } else if (zenTouch && touchArg >= 2) {
             // the first all-drivers boot bound the touchscreen on its GPIO interrupt and not one report came: read it like the pad
             IOLog("AnathemaI2CHID: I2CA.TPL0 polling override (antouch=%u), GPIO interrupt bypassed\n", touchArg);
@@ -829,13 +839,13 @@ class AnathemaI2CHID : public IOService {
         OSSafeReleaseNULL(node);
         if (map && map->getLength() < (pin + 1u) * 4) OSSafeReleaseNULL(map);
         if (!map) {
-            IOLog("AnathemaI2CHID: touchscreen: its interrupt pin cannot be read, polling without it\n");
+            IOLog("AnathemaI2CHID: interrupt pin cannot be read, polling without it\n");
             return nullptr;
         }
         OSSafeReleaseNULL(*keep);
         *keep = map;
         volatile uint32_t *reg = (volatile uint32_t *)map->getVirtualAddress() + pin;
-        IOLog("AnathemaI2CHID: touchscreen: interrupt pin %u of %s, register %08x\n", pin, path, *reg);
+        IOLog("AnathemaI2CHID: interrupt pin %u of %s, register %08x\n", pin, path, *reg);
         return reg;
     }
     static bool isAmdGpio(IOService *gpio) {
