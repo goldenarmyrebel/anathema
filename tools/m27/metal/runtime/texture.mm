@@ -1,3 +1,7 @@
+#include <vector>
+#include <atomic>
+#include <tuple>
+#include <map>
 // SPDX-License-Identifier: MIT
 // texture.mm: MTLTexture on a VkImage (spec 04 §4.4, §4.11). Every image lives in VK_IMAGE_LAYOUT_GENERAL from its
 // creation on, so encoders never track layouts (barriers at encoder boundaries order the accesses). Views share
@@ -8,16 +12,13 @@
 #import "encoders.h"
 #include <algorithm>
 
-// linear textures over a buffer come and go with their buffers, one or two per command buffer while WindowServer
-// scrolls a window; a new image cost a vkCreateImage, an allocation and a clear that waits for the queue (all the GPU
-// work before it). Their images are kept by shape and handed out again. A kept image is in GENERAL already and is
-// filled from the buffer before every use (uploadSurfaceIn), so nothing of its old contents shows.
+// linear textures over a buffer come and go with their buffers (PR #405)
 struct RecImage {
 	VkImage image;
 	VkDeviceMemory mem;
 	uint64_t bytes;
 };
-using RecKey = std::tuple<int, uint32_t, uint32_t, uint32_t, uint32_t>; // vk format, usage, create flags, width, height
+using RecKey = std::tuple<int, uint32_t, uint32_t, uint32_t, uint32_t>;
 static std::mutex gRecImagesLock;
 static std::multimap<RecKey, RecImage> gRecImages;
 static uint64_t gRecImageBytes;
@@ -29,9 +30,66 @@ static RecKey recKey(const AnaImage *im)
 	return {(int)im->vkFormat, im->usage, im->createFlags, im->extent.width, im->extent.height};
 }
 
+// Shared readback buffer pool: avoids pinning one 20 MiB BO per written IOSurface forever (512 MiB UMA).
+static std::mutex gRbPoolLock;
+static std::vector<AnaAlloc> gReadbackPool;
+static uint64_t gRbPoolBytes = 0;
+static constexpr size_t kRbPoolMaxCount = 2;
+static constexpr uint64_t kRbPoolMaxBytes = 64ull << 20;
+
+static bool rbPoolTake(AnaVk *vk, size_t need, AnaAlloc &out)
+{
+	{
+		std::lock_guard<std::mutex> g(gRbPoolLock);
+		for (auto it = gReadbackPool.begin(); it != gReadbackPool.end(); ++it) {
+			if (it->size >= need) {
+				out = *it;
+				gRbPoolBytes -= out.size;
+				gReadbackPool.erase(it);
+				return true;
+			}
+		}
+	}
+	if (!vk->alloc(need, true, out))
+		return false;
+	vk->liveReadbacks++;
+	vk->readbackBytes += out.size;
+	return true;
+}
+
+static void rbPoolPut(AnaVk *vk, AnaAlloc &rb)
+{
+	if (!rb.buf)
+		return;
+	bool keep = false;
+	{
+		std::lock_guard<std::mutex> g(gRbPoolLock);
+		if (gReadbackPool.size() < kRbPoolMaxCount && gRbPoolBytes + rb.size <= kRbPoolMaxBytes) {
+			gReadbackPool.push_back(rb);
+			gRbPoolBytes += rb.size;
+			keep = true;
+		}
+	}
+	if (!keep) {
+		vk->liveReadbacks--;
+		vk->readbackBytes -= rb.size;
+		vk->free(rb);
+	}
+	rb = {};
+}
+
 AnaImage::~AnaImage()
 {
 	AnaVk *vk = AnaVk::get();
+	if (bytes) {
+		vk->liveImages--;
+		vk->imageBytes -= bytes;
+	}
+	if (readback.buf) {
+		vk->liveReadbacks--;
+		vk->readbackBytes -= readback.size;
+		vk->free(readback);
+	}
 	if (recycle && image && mem && !surface) {
 		std::lock_guard<std::mutex> g(gRecImagesLock);
 		if (gRecImageBytes + bytes <= kRecImageMax) {
@@ -43,7 +101,6 @@ AnaImage::~AnaImage()
 	}
 	if (image) vk->vkDestroyImage(vk->dev, image, nullptr);
 	if (mem) vk->vkFreeMemory(vk->dev, mem, nullptr);
-	if (readback.buf) vk->free(readback);
 	if (surface) CFRelease(surface);
 }
 
@@ -264,24 +321,18 @@ static std::map<std::tuple<uint32_t, uint32_t, int, uint32_t, NSUInteger, NSUInt
 	}
 	if (img->recycle) {
 		const uint32_t k = reused ? ++gRecImageReused : ++gRecImageMade;
-		if (!reused && (k & (k - 1)) == 0) // 1, 2, 4, ...: a pool that does not fit the client shows here
+		if (!reused && (k & (k - 1)) == 0)
 			anaLog("linear texture images: %u made, %u used again (%llu KiB kept)", k, gRecImageReused.load(),
 			       (unsigned long long)(gRecImageBytes >> 10));
 	}
 	if (!reused) {
-		bool created;
-		{
-			created = vk->vkCreateImage(vk->dev, &ii, nullptr, &img->image) == VK_SUCCESS;
-		}
-		if (!created) {
+		if (vk->vkCreateImage(vk->dev, &ii, nullptr, &img->image) != VK_SUCCESS) {
 			anaLog("newTexture: vkCreateImage failed (%lux%lux%lu format %lu, %lu samples)", (unsigned long)_width, (unsigned long)_height,
 			       (unsigned long)_depth, (unsigned long)_pf, (unsigned long)_samples);
 			return nil;
 		}
 		VkMemoryRequirements req;
-		{
-			vk->vkGetImageMemoryRequirements(vk->dev, img->image, &req);
-		}
+		vk->vkGetImageMemoryRequirements(vk->dev, img->image, &req);
 		int type = -1;
 		for (uint32_t i = 0; i < vk->memProps.memoryTypeCount; i++)
 			if ((req.memoryTypeBits & (1u << i)) && (vk->memProps.memoryTypes[i].propertyFlags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)) {
@@ -294,17 +345,15 @@ static std::map<std::tuple<uint32_t, uint32_t, int, uint32_t, NSUInteger, NSUInt
 		VkMemoryAllocateInfo mai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
 		mai.allocationSize = req.size;
 		mai.memoryTypeIndex = (uint32_t)type;
-		bool got;
-		{
-			got = vk->vkAllocateMemory(vk->dev, &mai, nullptr, &img->mem) == VK_SUCCESS;
-		}
-		if (!got) {
+		if (vk->vkAllocateMemory(vk->dev, &mai, nullptr, &img->mem) != VK_SUCCESS) {
 			anaLog("newTexture: out of memory (%llu bytes)", (unsigned long long)req.size);
 			return nil;
 		}
 		vk->vkBindImageMemory(vk->dev, img->image, img->mem, 0);
 		img->bytes = req.size;
 	}
+	vk->liveImages++;
+	vk->imageBytes += img->bytes;
 	if (surf) {
 		img->surface = (IOSurfaceRef)CFRetain(surf);
 		img->plane = (uint32_t)plane;
@@ -728,31 +777,36 @@ static std::map<std::tuple<uint32_t, uint32_t, int, uint32_t, NSUInteger, NSUInt
 	AnaVk *vk = self.anaDevice.vk;
 	uint32_t w = im->extent.width, h = im->extent.height;
 	size_t row = (size_t)w * im->fmt->bytes;
-	{
-		std::lock_guard<std::mutex> g(im->surfaceLock);
-		if (!im->readback.buf && !vk->alloc(row * h, true, im->readback)) {
-			anaLog("IOSurface texture: no readback memory");
-			return nil;
-		}
+	AnaAlloc rb{};
+	if (!rbPoolTake(vk, row * h, rb)) {
+		anaLog("IOSurface texture: no readback memory");
+		return nil;
 	}
 	VkBufferImageCopy c{};
 	c.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
 	c.imageExtent = {w, h, 1};
-	vk->vkCmdCopyImageToBuffer(cb, im->image, VK_IMAGE_LAYOUT_GENERAL, im->readback.buf, 1, &c);
+	vk->vkCmdCopyImageToBuffer(cb, im->image, VK_IMAGE_LAYOUT_GENERAL, rb.buf, 1, &c);
 	return ^{
+		AnaAlloc localRb = rb;
 		std::lock_guard<std::mutex> g(keep->surfaceLock);
 		uint64_t t0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
 		IOSurfaceLock(keep->surface, 0, nullptr);
 		uint64_t t1 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
 		uint8_t *base = (uint8_t *)IOSurfaceGetBaseAddressOfPlane(keep->surface, keep->plane);
 		size_t pitch = IOSurfaceGetBytesPerRowOfPlane(keep->surface, keep->plane);
-		if (base)
-			for (uint32_t y = 0; y < h; y++)
-				memcpy(base + y * pitch, (const uint8_t *)keep->readback.map + y * row, row);
+		if (base) {
+			if (pitch == row) {
+				memcpy(base, localRb.map, row * h);
+			} else {
+				for (uint32_t y = 0; y < h; y++)
+					memcpy(base + y * pitch, (const uint8_t *)localRb.map + y * row, row);
+			}
+		}
 		uint64_t t2 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
 		IOSurfaceUnlock(keep->surface, 0, nullptr);
 		uint64_t t3 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
 		keep->lastSeed = IOSurfaceGetSeed(keep->surface); // our own write: no upload next time
+		rbPoolPut(vk, localRb);
 		// debug (plist DisplayTrace = 1): each write-back of a display-sized surface, how much of it is not black: a grid
 		// over the frame, and a row through the Dock; to find the frame a flash comes from
 		static const bool trace = [] {
