@@ -4,7 +4,7 @@
 //   AnathemaI2CDevice  an IOHIDDevice for each HID device the firmware declares on that bus
 // A device whose _CRS names an I/O APIC interrupt is read when it raises it. One with a GPIO interrupt (GpioInt) is
 // read when the pin asks, if a driver for its GPIO controller publishes an interrupt controller (AnathemaAMDGPIO);
-// else it is polled every 8 ms, every 4 ms while reports come (PollPace) and on the opt-in ASUF1209 precision path.
+// else it is polled every 8 ms; the Zenbook's opted-in pad and screen every 4 ms while reports come (PollPace::fast).
 #include <IOKit/IOService.h>
 #include <IOKit/IOWorkLoop.h>
 #include <IOKit/IOTimerEventSource.h>
@@ -310,6 +310,12 @@ public:
     AnathemaPadDevice *trackpad = nullptr;  // anpadgesture=2: the precision reports go there, as fingers
     bool precision = false;
     IOInterruptEventSource *interrupt;      // none: polled
+    IOMemoryMap *pinMap = nullptr;          // what `pin` points into
+    void free() override {
+        pin = nullptr;
+        OSSafeReleaseNULL(pinMap);
+        IOHIDDevice::free();
+    }
 
     bool mouseOnly = false;                 // anpadmouse=1: kZenMouseDescriptor instead of the pad's own
     IOReturn newReportDescriptor(IOMemoryDescriptor **descriptor) const override {
@@ -612,6 +618,7 @@ class AnathemaI2CHID : public IOService {
         devices[count++] = h;
         child->retain();
         h->node = child;
+        if (zenGesture || zenTouch) pace.fast = true;
         IOService *nub = OSDynamicCast(IOService, child);
         unsigned force = 0;
         if (zenGesture && reg == 1 &&
@@ -664,12 +671,13 @@ class AnathemaI2CHID : public IOService {
         if (PE_parse_boot_argn("anpadpoll", &force, sizeof(force)) &&
             zenbook_poll_pad(force, node->getName(plane), child->getName(plane), address, reg)) {
             IOLog("AnathemaI2CHID: I2CC.ETPD polling override, GPIO bypassed\n");
+            pace.fast = true;
             h->interrupt = nullptr;
         } else if (zenTouch && touchArg >= 2) {
             // the first all-drivers boot bound the touchscreen on its GPIO interrupt and not one report came: read it like the pad
             IOLog("AnathemaI2CHID: I2CA.TPL0 polling override (antouch=%u), GPIO interrupt bypassed\n", touchArg);
             h->interrupt = nullptr;
-            h->pin = pinRegister(child);
+            h->pin = pinRegister(child, &h->pinMap);
             h->gate.gated = touchArg == 3 && h->pin;
         } else {
             if (nub && nub->getProperty(gIOInterruptSpecifiersKey))
@@ -750,8 +758,9 @@ class AnathemaI2CHID : public IOService {
         return nullptr;
     }
 
-    /* the register of a GpioInt's pin, to read its level; the controller's own driver sets it up. Mapped for good */
-    static volatile uint32_t *pinRegister(IORegistryEntry *child) {
+    /* the register of a GpioInt's pin, to read its level; the controller's own driver sets it up. The mapping is the
+     * HID device's (`keep`), which releases it when it goes */
+    static volatile uint32_t *pinRegister(IORegistryEntry *child, IOMemoryMap **keep) {
         uint16_t pin = 0, flags = 0;
         char path[64];
         OSObject *o = evaluate(child, "_CRS");
@@ -769,6 +778,8 @@ class AnathemaI2CHID : public IOService {
             IOLog("AnathemaI2CHID: touchscreen: its interrupt pin cannot be read, polling without it\n");
             return nullptr;
         }
+        OSSafeReleaseNULL(*keep);
+        *keep = map;
         volatile uint32_t *reg = (volatile uint32_t *)map->getVirtualAddress() + pin;
         IOLog("AnathemaI2CHID: touchscreen: interrupt pin %u of %s, register %08x\n", pin, path, *reg);
         return reg;
@@ -882,7 +893,7 @@ class AnathemaI2CHID : public IOService {
         bool input = false, precision = false;
         for (int i = 0; i < count; i++) if (!devices[i]->interrupt) {
             unsigned n = 0;
-            while (n < PollPace::kReports && devices[i]->poll(n + 1)) n++;
+            while (n < pace.reports() && devices[i]->poll(n + 1)) n++;
             if (n) input = true;
             if (devices[i]->precision) precision = true;
         }
@@ -891,6 +902,7 @@ class AnathemaI2CHID : public IOService {
         startTimer(precision ? (unsigned)PollPace::kActiveMs : ms);
     }
     void startTimer(unsigned ms) {
+        if (!pace.fast) { timer->setTimeoutMS(ms); return; }     // as before: counted from the end of the reads
         uint64_t period;
         nanoseconds_to_absolutetime(ms * 1000000ull, &period);
         due = next_tick(due, mach_absolute_time(), period);

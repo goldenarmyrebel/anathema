@@ -148,6 +148,10 @@ int main() {
 
     // polling: faster while reports come, back to idle after kHold empty ticks
     PollPace pace;
+    assert(pace.reports() == 1);                             // not the Zenbook's: one read every 8 ms, whatever comes
+    for (int i = 0; i < 40; i++) assert(pace.next(i % 3 != 0) == 8);
+    pace.fast = true;
+    assert(pace.reports() == PollPace::kReports);
     assert(pace.next(false) == 8 && pace.next(true) == 4);
     for (unsigned i = 1; i < PollPace::kHold; i++) assert(pace.next(false) == 4);
     assert(pace.next(false) == 8 && pace.next(false) == 8);
@@ -164,6 +168,7 @@ int main() {
         uint64_t now = 0, due = 0;
         unsigned read = 0, worst = 0;
         PollPace p;
+        p.fast = drain;
         while (now < 2000000) {
             unsigned n = 0, limit = drain ? (unsigned)PollPace::kReports : 1;
             for (;;) {

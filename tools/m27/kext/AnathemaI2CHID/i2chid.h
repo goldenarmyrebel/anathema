@@ -256,12 +256,16 @@ struct ScreenGate {
 /* How often a device without an interrupt is read, in ms. It may make reports faster than we read them, and keeps
  * those we are late for: one read per tick then runs ever further behind the finger. So each tick reads until the
  * device has nothing more (at most kReports, a broken one could answer for ever), and ticks come faster for a while
- * after a report. */
+ * after a report. Only where `fast` is set, for the Zenbook's opted-in pad and screen: any other device is read as it always
+ * was, once every 8 ms. */
 struct PollPace {
     enum : unsigned { kIdleMs = 8, kActiveMs = 4, kHold = 12, kReports = 4 };
+    bool fast = false;
     unsigned active = 0;
 
+    unsigned reports() const { return fast ? (unsigned)kReports : 1; }
     unsigned next(bool input) {
+        if (!fast) return kIdleMs;
         if (input) active = kHold;
         else if (active) active--;
         return active ? kActiveMs : kIdleMs;
