@@ -108,6 +108,7 @@ public:
     uint16_t product = ZenTrackpad::kProduct;
     uint32_t location = 0;
     volatile uint8_t asked = 0;         // what feature report 1 was last asked about
+    volatile bool mtEnabled = false;    // the host has switched multitouch mode on (feature report 2): no frames before that
     unsigned seen = 0, sent = 0;        // reports the host asked for (logged, at most kLogged), frames we gave it
     uint64_t lastFed = 0;
     enum { kLogged = 64 };
@@ -146,6 +147,7 @@ public:
             report->complete();
         }
         if (id == 1 && n >= 2) asked = b[1];            // what the next read of report 1 is the answer to
+        if (id == 2 && type == kIOHIDReportTypeFeature && n >= 2 && b[1] != 0) mtEnabled = true;
         note("set", id, type, n, b[0] == id && n >= 2 ? b[1] : b[0], kIOReturnSuccess);
         return kIOReturnSuccess;
     }
@@ -159,6 +161,7 @@ public:
         return result;
     }
     void emit(const ZenTrackpad::Reports &r) {
+        if (!mtEnabled) return;
         for (unsigned i = 0; i < r.count; ++i) {
             IOBufferMemoryDescriptor *d = IOBufferMemoryDescriptor::withBytes(r.bytes[i], r.length[i], kIODirectionOut);
             if (!d) continue;
@@ -735,7 +738,7 @@ class AnathemaI2CHID : public IOService {
             // read it only while its pin is low, as the touchscreen (which reports evenly, where the pad stalled 40 ms)
             unsigned padGate = 1;
             if (!PE_parse_boot_argn("anpadgate", &padGate, sizeof(padGate)) || padGate) {
-                h->pin = pinRegister(child);
+                h->pin = pinRegister(child, &h->pinMap);
                 h->gate.gated = h->pin != nullptr;
             }
         } else if (zenTouch && touchArg >= 2) {

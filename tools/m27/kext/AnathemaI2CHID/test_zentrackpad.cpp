@@ -211,10 +211,10 @@ int main() {
     // the surface report carries the sensor's rectangle, and DB holds the others behind their lengths
     uint8_t all[ZenTrackpad::kFeatureMax], one[ZenTrackpad::kFeatureMax], a[5];
     assert(ZenTrackpad::feature(0xd9, one) == 17 && (one[1] | one[2] << 8) == 14750 && (one[5] | one[6] << 8) == 9600);
-    assert(ZenTrackpad::feature(0xdb, all) == 72 && all[0] == 0xdb && all[1] == 1 && all[2] == 2 && all[3] == 0 &&
-           all[4] == 0xd1 && all[6] == 13 && all[8] == 0xd3 && all[50] == 0xd9 && all[67] == 0x7f);
+    assert(ZenTrackpad::feature(0xdb, all) == 74 && all[0] == 0xdb && all[1] == 1 && all[2] == 2 && all[3] == 0 &&
+           all[4] == 0xd1 && all[6] == 13 && all[8] == 0xd3 && all[50] == 0xd9 && all[67] == 5 && all[68] == 0 && all[69] == 0x7f);
     ZenTrackpad::answer(0xdb, a);
-    assert(a[1] == 0xdb && a[3] == 0x49);
+    assert(a[1] == 0xdb && a[3] == 0x4b);
 
     // a click held when the reports stop is let go once, finger and button
     ZenTrackpad s;

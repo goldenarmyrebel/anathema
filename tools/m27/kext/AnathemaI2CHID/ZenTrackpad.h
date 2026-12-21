@@ -83,7 +83,7 @@ struct ZenTrackpad {
         case 0xd3: src = d3; n = sizeof(d3); break;
         case 0xa1: src = a1; n = sizeof(a1); break;
         case 0xd9: src = d9; n = sizeof(d9); break;
-        case 0xdb: {    // several of the above in one, each behind its length (the last without): asked first
+        case 0xdb: {    // several of the above in one, each behind its 2-byte LE length (including the last): asked first
             static const uint8_t list[] = {0xd1, 0xd3, 0xd0, 0xa1, 0xd9, 0x7f};
             size_t at = 0;
             out[at++] = 0xdb;
@@ -91,7 +91,7 @@ struct ZenTrackpad {
             for (unsigned i = 0; i < sizeof(list); ++i) {
                 uint8_t one[kFeatureMax];
                 const size_t len = feature(list[i], one);
-                if (i + 1 < sizeof(list)) { out[at++] = (uint8_t)len; out[at++] = 0; }
+                out[at++] = (uint8_t)len; out[at++] = 0;
                 for (size_t k = 0; k < len; ++k) out[at++] = one[k];
             }
             return at;
