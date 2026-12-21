@@ -10,9 +10,10 @@ build scripts can also get the firmware straight from linux-firmware.
 ## Firmware
 
 Every file is unmodified and byte for byte the file of the same name in
-[linux-firmware](https://git.kernel.org/pub/scm/linux/kernel/git/firmware/linux-firmware.git). They were checked against commit
-`69bc1ab24120d05e10f9a223f7ef49a517d0cbf1` by git blob id. All but one are also in tag `20261124`; the MT7925
-Bluetooth file is newer than that tag.
+[linux-firmware](https://git.kernel.org/pub/scm/linux/kernel/git/firmware/linux-firmware.git). They were checked by hash against
+commit `c46910a4cbd8332ac45205424c5383dfbcb99ac5` (tag `20261124`), except the MT7925 Bluetooth file, which is newer than that
+tag and was checked against `69bc1ab24120d05e10f9a223f7ef49a517d0cbf1`. That commit has newer MediaTek Wi-Fi files than these.
+`tools/m27/zenbook-s16/fetch_firmware.py` in [#348](https://github.com/summythq/anathema/pull/348) downloads and checks them.
 
 The licence texts are in `licenses/`, with the matching entries of
 linux-firmware's `WHENCE` in `licenses/WHENCE.excerpt`. The licences allow
