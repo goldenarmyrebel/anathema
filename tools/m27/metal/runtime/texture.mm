@@ -10,6 +10,8 @@
 // command buffer that wrote it completes, before its completed handlers (R4.11.3; no host-pointer import on Venus).
 #import "texture.h"
 #import "encoders.h"
+#include "twin.h"
+#include "calltimes.h"
 #include <algorithm>
 
 // linear textures over a buffer come and go with their buffers (PR #405)
@@ -24,6 +26,12 @@ static std::multimap<RecKey, RecImage> gRecImages;
 static uint64_t gRecImageBytes;
 static constexpr uint64_t kRecImageMax = 128ull << 20;
 static std::atomic<uint32_t> gRecImageMade{0}, gRecImageReused{0};
+
+static int anaStepClear()
+{
+	static const int id = anaStepId("texture: clear and wait (immediate)");
+	return id;
+}
 
 static RecKey recKey(const AnaImage *im)
 {
@@ -80,6 +88,7 @@ static void rbPoolPut(AnaVk *vk, AnaAlloc &rb)
 
 AnaImage::~AnaImage()
 {
+	ANA_STEP("texture: image destroyed or kept");
 	AnaVk *vk = AnaVk::get();
 	if (bytes) {
 		vk->liveImages--;
@@ -101,6 +110,7 @@ AnaImage::~AnaImage()
 	}
 	if (image) vk->vkDestroyImage(vk->dev, image, nullptr);
 	if (mem) vk->vkFreeMemory(vk->dev, mem, nullptr);
+	if (twin.buf) vk->free(twin);
 	if (surface) CFRelease(surface);
 }
 
@@ -140,6 +150,62 @@ static VkComponentSwizzle swz(MTLTextureSwizzle s)
 
 static std::mutex gSurfaceImagesLock;
 static std::map<std::tuple<uint32_t, uint32_t, int, uint32_t, NSUInteger, NSUInteger, NSUInteger>, std::weak_ptr<AnaImage>> gSurfaceImages;
+
+// ---- surfaces the display shows from video memory (twin.h) ----
+// Their images are kept: the pages no longer have the picture, so a texture made later must find the image. At most
+// kTwinMax; the one written longest ago gives way, after its picture went back into the pages.
+static const size_t kTwinMax = 4;
+static std::mutex gTwinLock;
+static std::vector<std::shared_ptr<AnaImage>> gTwinned;
+
+// the pages hold the picture again. With the image's surfaceLock held.
+static void untwin(AnaImage *im, const char *why)
+{
+	AnaVk *vk = AnaVk::get();
+	uint32_t w = im->extent.width, h = im->extent.height;
+	size_t row = (size_t)w * im->fmt->bytes;
+	if (!im->twinSet) return;
+	if (im->readback.buf || vk->alloc(row * h, true, im->readback)) {
+		vk->immediate([&](VkCommandBuffer cb) {
+			VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER, nullptr, VK_ACCESS_MEMORY_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT};
+			vk->vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &mb, 0, nullptr, 0, nullptr);
+			VkBufferImageCopy c{};
+			c.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+			c.imageExtent = {w, h, 1};
+			vk->vkCmdCopyImageToBuffer(cb, im->image, VK_IMAGE_LAYOUT_GENERAL, im->readback.buf, 1, &c);
+		});
+		IOSurfaceLock(im->surface, 0, nullptr);
+		uint8_t *base = (uint8_t *)IOSurfaceGetBaseAddressOfPlane(im->surface, im->plane);
+		size_t pitch = IOSurfaceGetBytesPerRowOfPlane(im->surface, im->plane);
+		for (uint32_t y = 0; base && y < h; y++)
+			memcpy(base + y * pitch, (const uint8_t *)im->readback.map + y * row, row);
+		IOSurfaceUnlock(im->surface, 0, nullptr);
+		im->lastSeed = IOSurfaceGetSeed(im->surface);
+	}
+	anaTwinClear(IOSurfaceGetID(im->surface));
+	im->twinSet = false;
+	anaLog("surface %u: no longer shown from video memory (%s)", IOSurfaceGetID(im->surface), why);
+}
+
+// the image has a twin now: keep it, and let the oldest go when there are too many
+static void keepTwinned(const std::shared_ptr<AnaImage> &im)
+{
+	std::shared_ptr<AnaImage> old;
+	{
+		std::lock_guard<std::mutex> g(gTwinLock);
+		auto it = std::find(gTwinned.begin(), gTwinned.end(), im);
+		if (it != gTwinned.end()) gTwinned.erase(it);
+		gTwinned.push_back(im);
+		if (gTwinned.size() > kTwinMax) {
+			old = gTwinned.front();
+			gTwinned.erase(gTwinned.begin());
+		}
+	}
+	if (old) {
+		std::lock_guard<std::mutex> g(old->surfaceLock);
+		untwin(old.get(), "others are shown");
+	}
+}
 
 @implementation AnaTexture {
 	std::shared_ptr<AnaImage> _img;
@@ -225,6 +291,7 @@ static std::map<std::tuple<uint32_t, uint32_t, int, uint32_t, NSUInteger, NSUInt
 
 	VkFormatProperties fp{};
 	{
+		ANA_STEP("texture: vkGetPhysicalDeviceFormatProperties");
 		vk->vkGetPhysicalDeviceFormatProperties(vk->phys, _fmt->vk, &fp);
 	}
 	VkFormatFeatureFlags ff = fp.optimalTilingFeatures;
@@ -274,6 +341,12 @@ static std::map<std::tuple<uint32_t, uint32_t, int, uint32_t, NSUInteger, NSUInt
 				anaLog("IOSurface %u: a second image (vk format %d, %lux%lu, %lu levels) besides (vk format %d, %lux%lu)", IOSurfaceGetID(surf),
 				       (int)_fmt->vk, (unsigned long)_width, (unsigned long)_height, (unsigned long)_levels, std::get<2>(e.first),
 				       (unsigned long)std::get<4>(e.first), (unsigned long)std::get<5>(e.first));
+				if (auto other = e.second.lock()) { // the new image is filled from the pages: they must be right, and stay so
+					std::lock_guard<std::mutex> o(other->surfaceLock);
+					untwin(other.get(), "a second image reads it");
+					other->noTwin = true;
+				}
+				img->noTwin = true;
 				break;
 			}
 	}
@@ -326,13 +399,21 @@ static std::map<std::tuple<uint32_t, uint32_t, int, uint32_t, NSUInteger, NSUInt
 			       (unsigned long long)(gRecImageBytes >> 10));
 	}
 	if (!reused) {
-		if (vk->vkCreateImage(vk->dev, &ii, nullptr, &img->image) != VK_SUCCESS) {
+		bool created;
+		{
+			ANA_STEP("texture: vkCreateImage");
+			created = vk->vkCreateImage(vk->dev, &ii, nullptr, &img->image) == VK_SUCCESS;
+		}
+		if (!created) {
 			anaLog("newTexture: vkCreateImage failed (%lux%lux%lu format %lu, %lu samples)", (unsigned long)_width, (unsigned long)_height,
 			       (unsigned long)_depth, (unsigned long)_pf, (unsigned long)_samples);
 			return nil;
 		}
 		VkMemoryRequirements req;
-		vk->vkGetImageMemoryRequirements(vk->dev, img->image, &req);
+		{
+			ANA_STEP("texture: vkGetImageMemoryRequirements");
+			vk->vkGetImageMemoryRequirements(vk->dev, img->image, &req);
+		}
 		int type = -1;
 		for (uint32_t i = 0; i < vk->memProps.memoryTypeCount; i++)
 			if ((req.memoryTypeBits & (1u << i)) && (vk->memProps.memoryTypes[i].propertyFlags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)) {
@@ -345,7 +426,12 @@ static std::map<std::tuple<uint32_t, uint32_t, int, uint32_t, NSUInteger, NSUInt
 		VkMemoryAllocateInfo mai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
 		mai.allocationSize = req.size;
 		mai.memoryTypeIndex = (uint32_t)type;
-		if (vk->vkAllocateMemory(vk->dev, &mai, nullptr, &img->mem) != VK_SUCCESS) {
+		bool got;
+		{
+			ANA_STEP("texture: vkAllocateMemory");
+			got = vk->vkAllocateMemory(vk->dev, &mai, nullptr, &img->mem) == VK_SUCCESS;
+		}
+		if (!got) {
 			anaLog("newTexture: out of memory (%llu bytes)", (unsigned long long)req.size);
 			return nil;
 		}
@@ -363,6 +449,7 @@ static std::map<std::tuple<uint32_t, uint32_t, int, uint32_t, NSUInteger, NSUInt
 	VkImageAspectFlags asp = img->aspects;
 	// one layout for the image's whole life; new textures read as zero (deterministic, like new buffers). A reused one is
 	// in that layout already and is overwritten from its buffer before any use
+	AnaStepTimer clearStep(anaStepClear());
 	if (!reused) vk->immediate([&](VkCommandBuffer cb) {
 		VkImageMemoryBarrier b{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
 		b.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
@@ -728,6 +815,12 @@ static std::map<std::tuple<uint32_t, uint32_t, int, uint32_t, NSUInteger, NSUInt
 	uint32_t seed = IOSurfaceGetSeed(im->surface);
 	if (seed == im->lastSeed)
 		return;
+	if (im->twinSet) { // the processor wrote into pages that are not the picture any more: its change is all we have
+		anaTwinClear(IOSurfaceGetID(im->surface));
+		im->twinSet = false;
+		im->noTwin = true;
+		anaLog("surface %u: written by the processor while shown from video memory", IOSurfaceGetID(im->surface));
+	}
 	IOSurfaceLock(im->surface, kIOSurfaceLockReadOnly, nullptr);
 	const uint8_t *base = (const uint8_t *)IOSurfaceGetBaseAddressOfPlane(im->surface, im->plane);
 	size_t pitch = IOSurfaceGetBytesPerRowOfPlane(im->surface, im->plane);
@@ -777,6 +870,24 @@ static std::map<std::tuple<uint32_t, uint32_t, int, uint32_t, NSUInteger, NSUInt
 	AnaVk *vk = self.anaDevice.vk;
 	uint32_t w = im->extent.width, h = im->extent.height;
 	size_t row = (size_t)w * im->fmt->bytes;
+	// A surface the display shows: its picture goes into its twin, card to card. The first time also into the pages, and
+	// the display is told when that command buffer is done; from then on the twin alone.
+	bool tellTwin = false;
+	const uint32_t sid = IOSurfaceGetID(im->surface);
+	if (im->plane == 0 && im->fmt->bytes == 4 && w >= 640 && h >= 480 && IOSurfaceGetPixelFormat(im->surface) == 'BGRA' && anaTwinUsable()) {
+		uint32_t state = anaTwinState(sid);
+		std::lock_guard<std::mutex> g(im->surfaceLock);
+		if (im->twinSet && !(state & kTwinSet)) im->twinSet = false, im->twinLost = true; // the driver gave it up: the pages again
+		if (!im->noTwin && state && (im->twin.buf || vk->alloc(row * h, anaTwinMapped(), im->twin))) {
+			VkBufferImageCopy t{};
+			t.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+			t.imageExtent = {w, h, 1};
+			vk->vkCmdCopyImageToBuffer(cb, im->image, VK_IMAGE_LAYOUT_GENERAL, im->twin.buf, 1, &t);
+			if (im->twinSet)
+				return nil;
+			tellTwin = true;
+		}
+	}
 	AnaAlloc rb{};
 	if (!rbPoolTake(vk, row * h, rb)) {
 		anaLog("IOSurface texture: no readback memory");
@@ -788,6 +899,18 @@ static std::map<std::tuple<uint32_t, uint32_t, int, uint32_t, NSUInteger, NSUInt
 	vk->vkCmdCopyImageToBuffer(cb, im->image, VK_IMAGE_LAYOUT_GENERAL, rb.buf, 1, &c);
 	return ^{
 		AnaAlloc localRb = rb;
+		if (tellTwin) {
+			bool first = false;
+			{
+				std::lock_guard<std::mutex> g(keep->surfaceLock);
+				if (!keep->twinSet && !keep->noTwin && (anaTwinSet(sid, anaTwinMapped() ? (uint64_t)keep->twin.map : keep->twin.addr, row * h, (uint32_t)row) & kTwinSet))
+					keep->twinSet = first = true;
+			}
+			if (first) {
+				anaLog("surface %u: shown from video memory from now on", sid);
+				keepTwinned(keep);
+			}
+		}
 		std::lock_guard<std::mutex> g(keep->surfaceLock);
 		uint64_t t0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
 		IOSurfaceLock(keep->surface, 0, nullptr);
@@ -806,6 +929,11 @@ static std::map<std::tuple<uint32_t, uint32_t, int, uint32_t, NSUInteger, NSUInt
 		IOSurfaceUnlock(keep->surface, 0, nullptr);
 		uint64_t t3 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
 		keep->lastSeed = IOSurfaceGetSeed(keep->surface); // our own write: no upload next time
+		if (keep->twinLost && base) {
+			if (!keep->twinSet) anaTwinClear(sid);
+			keep->twinLost = false;
+			anaLog("surface %u: the driver gave its twin up, shown from its pages again", sid);
+		}
 		rbPoolPut(vk, localRb);
 		// debug (plist DisplayTrace = 1): each write-back of a display-sized surface, how much of it is not black: a grid
 		// over the frame, and a row through the Dock; to find the frame a flash comes from

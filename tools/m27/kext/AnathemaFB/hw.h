@@ -83,9 +83,9 @@ struct FBHW {
 
 enum { kANFBEnable = 1, kANFBScaled = 2, kANFBNoCursor = 4, kANFBVerbose = 8, kANFBSleep = 16 };
 
-// virtio-gpu's 3D side (VIRGL, contexts, blobs, the AnathemaVirtGPU user client) only with boot-arg anvgpu3d=1; without
-// it the device is driven as a display only, whatever the host offers
-bool anvgpu3dOn();
+// virtio-gpu's 3D side (VIRGL, contexts, blobs, the AnathemaVirtGPU user client): on where the device offers VIRGL;
+// boot-arg anvgpu3d=0 drives it as a display only, whatever the host offers (probe_policy.h, fb3DWay)
+bool anvgpu3dOn(bool offered);
 
 static inline uint32_t rd32(FBHW *h, uint32_t off) { return *(volatile uint32_t *)(h->mmio + off); }
 static inline void wr32(FBHW *h, uint32_t off, uint32_t v) { *(volatile uint32_t *)(h->mmio + off) = v; }
@@ -113,6 +113,15 @@ uint32_t virtioStride(uint32_t width);
 bool virtioFlush(FBHW *h);
 bool virtioRefresh(FBHW *h);
 bool virtioOwnsConsole(FBHW *h, uint64_t consoleBase);
+IOMemoryDescriptor *virtioScanoutMemory(FBHW *h);                 // the output's framebuffer pages (not retained)
+void virtioServer(FBHW *h, const void *task);                      // the task that has the framebuffer open
+bool virtioSurfaceBusy(FBHW *h, uint32_t sid, uint64_t *mark);      // "AnathemaFBSurfaceBusy" (ANVGPU_TWIN_BUSY marks, AnaBusyMarks.h)
+IOReturn virtioPipeShow(FBHW *h, void *frame);                     // a VPipeFrame from the display pipe: flip to it
+void virtioPipeCopy(FBHW *h);
+bool virtioPipeDone(FBHW *h, uint64_t seq);                         // the host has taken that flip
+void virtioCollect(FBHW *h);                                        // surface blobs idle for 1 s let go
+void virtioPipeRelease(FBHW *h);                                    // the pipe stopped: the framebuffer again
+void virtioHostVisible(FBHW *h, uint64_t *base, uint64_t *len);     // the host-visible region (physical)
 bool virtioCursorImage(FBHW *h, const uint32_t *argb64x64, uint32_t hotX, uint32_t hotY);   // spin-lock safe
 void virtioCursorHide(FBHW *h);                                                          // spin-lock safe
 void virtioCursorState(FBHW *h, int32_t x, int32_t y, bool visible);                     // spin-lock safe
