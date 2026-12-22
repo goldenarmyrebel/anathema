@@ -438,10 +438,10 @@ pub fn deliberate_end(hdr: &[u8], panic: &[u8]) -> bool {
     hdr.get(HDR_HALT as usize) == Some(&1) || hook("_halt_all_cpus") || hook("_PEHaltRestart")
 }
 
-/// With `\anathema\xbootkeep` on the ESP the loader arms BootNext on every start, so every reset returns to it once; this
-/// says whether to arm now. No log area from the previous run (a power-on): arm. Otherwise only when that run ended by
-/// its own choice: a kernel that resets over and over is returned to once (the start after the first reset does not
-/// arm), then the firmware's own order takes over, so there is no reset loop.
+/// With `\anathema\xbootkeep` on the ESP the loader may arm BootNext on each start; this says whether to arm now: only
+/// when the previous run left its log area and ended by its own choice. No log area means a power-on, but also a
+/// firmware that clears RAM on reset, or no report mode: arming then could loop, so it does not. A kernel that resets
+/// over and over is returned to at most once, then the firmware's own order takes over.
 pub fn keep_arms(prev: Option<(&[u8], &[u8])>) -> bool {
-    prev.map_or(true, |(hdr, panic)| deliberate_end(hdr, panic))
+    prev.is_some_and(|(hdr, panic)| deliberate_end(hdr, panic))
 }

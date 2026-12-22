@@ -196,20 +196,26 @@ mod uefi_app {
     // never starts, a fault) would otherwise fall through to the next boot entry, and the RAM that holds its log is gone
     // before this loader can save it. BootNext is set to BootCurrent, the entry this loader was started from, and the marker
     // is deleted, so a second reset goes to the firmware's own order and a reset loop is not possible.
-    // \anathema\xbootkeep (persistent): the same on every start, except after a run that ended in a panic or an unexplained
-    // reset (that start does not arm, so a kernel that resets every time is returned to once and then goes to the firmware's order).
+    // \anathema\xbootkeep (persistent): the same, but only on a start whose previous run left its log and ended by its own
+    // choice. After a power-on, a panic, an unexplained reset or a reset the firmware cleared the RAM on, it does not arm, so a
+    // kernel that resets every time is returned to at most once.
     fn arm_bootnext(fs: &mut FileSystem, prev_arms: bool) -> String {
         use uefi::runtime::{self, VariableAttributes, VariableVendor};
         let marker = cstr16!("\\anathema\\xbootnext");
-        let one_shot = fs.read(marker).is_ok();
-        let keep = fs.read(cstr16!("\\anathema\\xbootkeep")).is_ok();
+        let present = fs.try_exists(marker).ok() == Some(true);
+        // as \anathema\xpoweroff: a marker the loader cannot delete (read-only or broken FAT) must not arm on every start
+        let one_shot = present && anathema_xboot::consume_once(fs, |fs| fs.try_exists(marker).ok(), |fs| {
+            let _ = fs.remove_file(marker);
+        });
+        if present && !one_shot {
+            return String::from("bootnext: xbootnext could not be deleted, not armed\n");
+        }
+        let keep = fs.try_exists(cstr16!("\\anathema\\xbootkeep")).unwrap_or(false);
         if !one_shot && !keep {
             return String::new();
         }
-        if one_shot {
-            let _ = fs.remove_file(marker);
-        } else if !prev_arms {
-            return String::from("bootnext: xbootkeep not armed, the previous run ended in a panic or an unexplained reset\n");
+        if !one_shot && !prev_arms {
+            return String::from("bootnext: xbootkeep not armed, no log of the previous run or it ended in a panic or an unexplained reset\n");
         }
         let mut buf = [0u8; 2];
         let cur = match runtime::get_variable(cstr16!("BootCurrent"), &VariableVendor::GLOBAL_VARIABLE, &mut buf) {

@@ -13,8 +13,9 @@ fn hook(name: &str) -> u8 {
 }
 
 #[test]
-fn a_power_on_with_no_previous_log_arms() {
-    assert!(keep_arms(None));
+fn no_previous_log_does_not_arm() {
+    // a power-on, but also a firmware that clears RAM on reset, or no report mode: none of them may arm
+    assert!(!keep_arms(None));
 }
 
 #[test]
@@ -36,7 +37,9 @@ fn a_panic_or_an_unexplained_reset_does_not_arm() {
 
 #[test]
 fn a_reset_loop_is_returned_to_once() {
-    // start 1 arms (power-on), the kernel resets with no hook; start 2 sees that and does not arm
-    assert!(keep_arms(None));
+    // start 1 follows a restart and arms, the kernel resets with no hook; start 2 sees that and does not arm
+    assert!(keep_arms(Some((&hdr(0, 1), b""))));
     assert!(!keep_arms(Some((&hdr(0, 0), b""))));
+    // and if the firmware cleared the RAM on that reset, start 2 has no log and does not arm either
+    assert!(!keep_arms(None));
 }

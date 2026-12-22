@@ -30,6 +30,12 @@ It needs this tree's loader; an older `BOOTX64.EFI` ignores the file. In the r27
 The loader's choice of entry could not be tried on a PC; the call compiles for the UEFI target. If the log says
 `bootnext: BootCurrent not readable`, the firmware does not give the loader an entry number and the file does nothing.
 
+`\anathema\xbootkeep` (recipe: `M27_REPORT=1 M27_BOOTNEXT=keep`; without `M27_REPORT=1` the recipe refuses it) stays on the
+ESP and arms `BootNext` only on a start whose previous run left its log and ended in a shutdown or a restart. It does not arm
+after a power-on, a panic or an unexplained reset. Some firmware clears the RAM on a reset; then no log is left, which looks
+the same as a power-on, so it does not arm either: on such a PC the file does nothing, and `xbootnext` is the one to use.
+A marker the loader cannot delete (a read-only or damaged ESP) does nothing at all, as with `xpoweroff`.
+
 ## Persistent single-stick logs
 
 The experimental 27.3 option saves loader checkpoints on the EFI partition and userspace snapshots
